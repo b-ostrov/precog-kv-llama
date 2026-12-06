@@ -57,15 +57,13 @@ def _tool_summary(t: dict[str, Any]) -> str:
 
 def _decider_context(
     messages: list[dict[str, Any]],
-    max_tool_chars: int = 2400,
+    max_tool_chars: int = 2000,
     max_system_chars: int = 400,
-    max_recent_messages: int = 10,
+    max_user_chars: int = 1200,
+    max_recent_messages: int = 8,
+    max_total_chars: int = 6500,
 ) -> str:
-    """Build compact conversation state for the non-causal 4B Decider.
-
-    Huge agentic system prompts (e.g. 6k+ tokens of skills/memory) are trimmed because
-    non-causal Decider cannot reuse KV cache across turns and receives tool schemas via `criteria`.
-    """
+    """Build compact, bounded conversation state for the non-causal 4B Decider (guaranteed << 8192 tokens)."""
     sys_msgs = [m for m in messages if m.get("role") == "system"]
     other_msgs = [m for m in messages if m.get("role") != "system"]
     if len(other_msgs) > max_recent_messages:
@@ -89,7 +87,7 @@ def _decider_context(
         role = m.get("role")
         if role == "tool":
             raw_c = str(m.get("content", ""))
-            limit = max_tool_chars if idx == last_tool_idx else min(600, max_tool_chars)
+            limit = max_tool_chars if idx == last_tool_idx else min(400, max_tool_chars)
             if len(raw_c) > limit:
                 c = (
                     raw_c[:limit]
@@ -98,12 +96,39 @@ def _decider_context(
                 )
             else:
                 c = raw_c
-            trimmed.append(dict(m, content=c))
-        elif role == "assistant" and len(str(m.get("content", ""))) > 1600:
-            trimmed.append(dict(m, content=str(m.get("content", ""))[:1600] + " ..."))
+            trimmed.append({"role": "tool", "name": m.get("name", ""), "content": c})
+        elif role == "user":
+            raw_u = str(m.get("content", ""))
+            if len(raw_u) > max_user_chars:
+                raw_u = raw_u[:800] + "\n... [trimmed] ...\n" + raw_u[-(max_user_chars - 800):]
+            trimmed.append({"role": "user", "content": raw_u})
+        elif role == "assistant":
+            nm: dict[str, Any] = {"role": "assistant"}
+            raw_a = str(m.get("content") or "")
+            if raw_a:
+                nm["content"] = raw_a[:800] + (" ..." if len(raw_a) > 800 else "")
+            if m.get("tool_calls"):
+                compact_calls = []
+                for tc in m["tool_calls"][:4]:
+                    fn = tc.get("function") or {}
+                    args_s = fn.get("arguments", "")
+                    if not isinstance(args_s, str):
+                        args_s = json.dumps(args_s, ensure_ascii=False)
+                    compact_calls.append({"name": fn.get("name", ""), "arguments": args_s[:200]})
+                nm["tool_calls"] = compact_calls
+            trimmed.append(nm)
         else:
-            trimmed.append(m)
-    return json.dumps({"conversation": trimmed}, ensure_ascii=False)
+            trimmed.append({"role": str(role), "content": str(m.get("content", ""))[:400]})
+
+    # Hard total character cap so non-causal Decider NEVER approaches its 8192-token batch limit
+    s = json.dumps({"conversation": trimmed}, ensure_ascii=False)
+    while len(s) > max_total_chars and len(trimmed) > 2:
+        drop_idx = 1 if trimmed[0].get("role") == "system" else 0
+        trimmed.pop(drop_idx)
+        s = json.dumps({"conversation": trimmed}, ensure_ascii=False)
+    if len(s) > max_total_chars:
+        s = s[:max_total_chars]
+    return s
 
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -612,9 +637,27 @@ class PreCogKVRuntime:
             )
 
         # 3. Confident fast path -> Steering Projector (16 virtual QSA KV slots, zero text, zero disk I/O, think=0!)
+        #    Cap tool-call generation length to prevent runaway loops; if a steered tool call fails to emit
+        #    a valid tool_call block, cleanly fall back to reasoning_aware_main.
+        proj_max_tokens = min(max_tokens, 384) if chosen != "no_tool" else max_tokens
         p_res = self.run_projector(
             messages, tools, chosen, d["confidence"], d["margin"],
-            max_tokens=max_tokens, prefix_at=prefix_at, dec_vec=d.get("h31"),
+            max_tokens=proj_max_tokens, prefix_at=prefix_at, dec_vec=d.get("h31"),
         )
+        if chosen != "no_tool" and not p_res.get("calls"):
+            out, s_main = self.ep.chat_completions(
+                messages=messages, tools=tools, enable_thinking=True,
+                reasoning_budget=128, max_tokens=max_tokens,
+            )
+            msg = out["choices"][0]["message"]
+            return dict(
+                path="reasoning_aware_main",
+                projector_fallback=True,
+                calls=msg.get("tool_calls") or [],
+                content=(msg.get("content") or "").strip(),
+                reasoning_content=msg.get("reasoning_content") or "",
+                decider={k: v for k, v in d.items() if k != "h31"},
+                seconds_main=s_main,
+            )
         p_res["decider"] = {k: v for k, v in d.items() if k != "h31"}
         return p_res

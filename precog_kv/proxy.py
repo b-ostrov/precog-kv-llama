@@ -205,12 +205,24 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
             max_tokens = max(16, min(max_tokens, 2048))
             want_stream = bool(req.get("stream", False))
 
-            # Multimodal / image requests -> passthrough transparently directly to Main
+            # Smart passthrough directly to Main (X-SWAT-Bypass: 1):
+            #  - multimodal / image / audio turns
+            #  - structured output / JSON schema / custom grammar requests
+            #  - plain non-tool chats with no tool response to KV-map (preserves native LCP cache & zero overhead)
+            passthrough_reason = None
             if _has_multimodal(messages):
+                passthrough_reason = "passthrough_multimodal"
+            elif req.get("response_format") or req.get("json_schema") or req.get("grammar"):
+                passthrough_reason = "passthrough_structured_out"
+            elif not tools and not (messages and messages[-1].get("role") == "tool"):
+                passthrough_reason = "passthrough_no_tools"
+
+            if passthrough_reason:
                 try:
+                    t_pt = time.monotonic()
                     st, ct, body = runtime.ep.passthrough_raw_chat(raw_body)
-                    self._send_bytes(st, ct, body, extra_headers={"X-SWAT-Applied": "passthrough_multimodal"})
-                    print("[precog-kv] passthrough_multimodal", flush=True)
+                    self._send_bytes(st, ct, body, extra_headers={"X-SWAT-Applied": passthrough_reason})
+                    print(f"[precog-kv] {passthrough_reason} stream={want_stream} elapsed={time.monotonic()-t_pt:.2f}s", flush=True)
                 except Exception as exc:
                     self._send_json(502, {"error": {"message": str(exc), "type": "precog_passthrough_error"}})
                 return
@@ -222,8 +234,12 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
             try:
                 res = runtime.complete_turn(norm_msgs, tools=tools, max_tokens=max_tokens, prefix_at=prefix_at)
             except Exception as exc:
-                print(f"[precog-kv] ERROR: {exc}", flush=True)
-                self._send_json(500, {"error": {"message": str(exc), "type": "precog_kv_error"}})
+                print(f"[precog-kv] ERROR ({exc}) -> failing open to native Main", flush=True)
+                try:
+                    st, ct, body = runtime.ep.passthrough_raw_chat(raw_body)
+                    self._send_bytes(st, ct, body, extra_headers={"X-SWAT-Applied": "fail_open_native"})
+                except Exception as exc2:
+                    self._send_json(500, {"error": {"message": f"{exc} | fallback: {exc2}", "type": "precog_kv_error"}})
                 return
 
             elapsed = time.monotonic() - t0
