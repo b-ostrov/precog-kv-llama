@@ -69,9 +69,9 @@ def generate_problem_solution_chart(out_path: Path) -> None:
     )
 
     # ── Top subplot: Heavy 23k-token episode (8,045-token route JSON) ──
-    labels = ["Main Alone\n(Thinking)", "Text-Routed\nHybrid", "PreCogKV 1.0\n(KV + Mapper)"]
-    main_gpu = np.array([40.8, 30.0, 11.9])
-    dec_map = np.array([0.0, 2.7, 7.6])
+    labels = ["Main Alone\n(Thinking)", "Text-Routed\nHybrid", "PreCogKV 1.0\n(Transport v2)"]
+    main_gpu = np.array([40.8, 30.0, 10.1])
+    dec_map = np.array([0.0, 2.7, 5.9])
     ext_tool = np.array([13.0, 7.2, 14.0])
     y = np.arange(len(labels))
 
@@ -89,7 +89,7 @@ def generate_problem_solution_chart(out_path: Path) -> None:
     annots = [
         "53.8s total\nMain 40.8s · 736 think tok",
         "39.9s total\nMain 30.0s · 40 think tok",
-        "33.5s total · Main 11.9s (3.43×!)\n7,784 JSON tok skipped · 0 think",
+        "30.0s total · Main 10.1s (4.04×!)\n7,784 JSON tok skipped · 0 think",
     ]
     for i, (t, txt) in enumerate(zip(main_gpu + dec_map + ext_tool, annots)):
         col = C_EM_DK if i == 2 else HF_SUB
@@ -100,7 +100,7 @@ def generate_problem_solution_chart(out_path: Path) -> None:
     metrics = ["Main GPU\nTime (s)", "Compute Time\n(no ext API)", "Total Wall\nClock (s)", "Think Tokens\n(÷ 10)"]
     v_think = [32.61, 32.6, 40.23, 42.0]
     v_text = [20.21, 23.0, 27.60, 12.0]
-    v_precog = [10.24, 15.5, 23.54, 3.6]
+    v_precog = [8.60, 12.6, 20.60, 3.6]
 
     x = np.arange(len(metrics))
     w = 0.26
@@ -121,7 +121,7 @@ def generate_problem_solution_chart(out_path: Path) -> None:
     ax2.set_ylim(0, 54)
     ax2.legend(loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=3, frameon=False, labelcolor=HF_SUB, fontsize=9.8)
 
-    ax2.annotate("3.18× less GPU", xy=(0 + w, 15.0), xytext=(0.40, 39.5),
+    ax2.annotate("3.79× less GPU", xy=(0 + w, 13.5), xytext=(0.40, 39.5),
                  ha="center", color=C_EM_DK, fontsize=10.0, fontweight="bold",
                  arrowprops=dict(arrowstyle="->", color=C_EM_DK, lw=1.4))
     ax2.annotate("11.7× fewer think", xy=(3 + w, 8.5), xytext=(3.18, 28.5),

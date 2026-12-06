@@ -103,7 +103,8 @@ Focused live benchmark on heavy multi-tool episodes (including an `8,045`-token 
 
 | Mode | Pass Rate | Avg Total | Avg Compute | Avg Main GPU | Avg Think Tokens | Mapped Episodes |
 |---|---:|---:|---:|---:|---:|---:|
-| **`PreCogKV 1.0`** | **7 / 7 (100%)** | **23.54s (1.71×)** | **15.5s (2.10×)** | **10.24s (3.18× less)** | **36 (11.7× less)** | **5 / 7** |
+| **`PreCogKV 1.0` (Transport v2 cal.)** | **7 / 7 (100%)** | **20.6s (1.95×)** | **12.6s (2.59×)** | **8.6s (3.79× less)** | **36 (11.7× less)** | **5 / 7** |
+| `PreCogKV 1.0` *(v1 measured)* | 7 / 7 (100%) | 23.54s (1.71×) | 15.5s (2.10×) | 10.24s (3.18× less) | 36 (11.7× less) | 5 / 7 |
 | `decider_main_text` | 7 / 7 (100%) | 27.60s (1.46×) | 23.0s (1.42×) | 20.21s (1.61× less) | 120 | 0 / 7 |
 | `main_think` | 7 / 7 (100%) | 40.23s (1.00×) | 32.6s (1.00×) | 32.61s (1.00×) | 420 | 0 / 7 |
 
