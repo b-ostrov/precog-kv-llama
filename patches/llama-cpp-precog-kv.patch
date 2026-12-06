@@ -11,7 +11,7 @@ index 18e3413b..272591d2 100644
  private:
      // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f42369ad..52250d44 100644
+index f42369ad..b5ae5c2b 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -29,6 +29,9 @@
@@ -101,37 +101,53 @@ index f42369ad..52250d44 100644
          g_spec_prof.t_target += ggml_time_us() - t_tgt0;
  
          if (ret != 0) {
-@@ -6157,6 +6200,29 @@ void server_routes::init_routes() {
+@@ -6157,6 +6200,45 @@ void server_routes::init_routes() {
  
      this->post_chat_completions = [this](const server_http_req & req) {
          auto res = create_response();
++        bool swat_bypass = false;
++        for (const auto & h : req.headers) {
++            auto k = h.first;
++            std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return std::tolower(c); });
++            if (k == "x-swat-bypass" && h.second == "1") { swat_bypass = true; break; }
++        }
 +        const auto swat_root = swat_experiment::root_dir();
-+        if (!swat_root.empty()) {
-+            std::ifstream input(swat_root + "/.authorization.json");
-+            const std::string text((std::istreambuf_iterator<char>(input)), {});
-+            const auto config = json::parse(text);
-+            const auto alias = config.value("ui_model", std::string());
-+            if (config.value("ui_enabled", false) && params.model_alias.count(alias)) {
-+                httplib::Client client("127.0.0.1", 18096);
-+                client.set_connection_timeout(5, 0);
-+                client.set_read_timeout(600, 0);
-+                const httplib::Headers headers = {{"X-SWAT-Token", config.at("token").get<std::string>()}};
-+                const auto reply = client.Post("/v1/chat/completions", headers, req.body, "application/json");
-+                if (!reply) {
-+                    res->error(format_error_response("SWAT UI bridge is unavailable; no unpatched response was generated", ERROR_TYPE_SERVER));
-+                    return res;
++        if (!swat_bypass && !swat_root.empty()) {
++            try {
++                std::ifstream input(swat_root + "/.authorization.json");
++                const std::string text((std::istreambuf_iterator<char>(input)), {});
++                const auto config = json::parse(text);
++                const auto alias = config.value("ui_model", std::string());
++                const int ui_port = config.value("ui_port", 18096);
++                const bool fail_open = config.value("ui_fail_open", true);
++                if (config.value("ui_enabled", false) && params.model_alias.count(alias)) {
++                    httplib::Client client("127.0.0.1", ui_port);
++                    client.set_connection_timeout(3, 0);
++                    client.set_read_timeout(600, 0);
++                    const httplib::Headers headers = {{"X-SWAT-Token", config.at("token").get<std::string>()}};
++                    const auto reply = client.Post("/v1/chat/completions", headers, req.body, "application/json");
++                    if (reply && reply->status >= 200 && reply->status < 500) {
++                        res->status = reply->status;
++                        res->content_type = reply->get_header_value("Content-Type");
++                        res->data = reply->body;
++                        const auto applied = reply->get_header_value("X-SWAT-Applied");
++                        if (!applied.empty()) res->headers["X-SWAT-Applied"] = applied;
++                        return res;
++                    }
++                    if (!fail_open) {
++                        res->error(format_error_response("SWAT UI bridge is unavailable; no unpatched response was generated", ERROR_TYPE_SERVER));
++                        return res;
++                    }
++                    SRV_WRN("%s", "PreCogKV UI bridge unavailable; failing open to native /v1/chat/completions\n");
 +                }
-+                res->status = reply->status;
-+                res->content_type = reply->get_header_value("Content-Type");
-+                res->data = reply->body;
-+                res->headers["X-SWAT-Applied"] = reply->get_header_value("X-SWAT-Applied");
-+                return res;
++            } catch (const std::exception & e) {
++                SRV_WRN("PreCogKV UI bridge hook error (%s); failing open\n", e.what());
 +            }
 +        }
          std::vector<raw_buffer> files;
          json body = json::parse(req.body);
          json body_parsed = oaicompat_chat_params_parse(
-@@ -6452,6 +6518,36 @@ void server_routes::init_routes() {
+@@ -6452,6 +6534,36 @@ void server_routes::init_routes() {
          return res;
      };
  
@@ -168,7 +184,7 @@ index f42369ad..52250d44 100644
      this->post_systemone = [this](const server_http_req & req) {
          auto res = create_response();
          const auto & decision = ctx_server.decision;
-@@ -6462,6 +6558,18 @@ void server_routes::init_routes() {
+@@ -6462,6 +6574,18 @@ void server_routes::init_routes() {
  
          const json body = json::parse(req.body);
          const auto questions = decision.parse_questions(body);
@@ -187,7 +203,7 @@ index f42369ad..52250d44 100644
  
          std::vector<raw_buffer> files;
          const json state = decision.parse_state(body, files);
-@@ -6478,6 +6586,12 @@ void server_routes::init_routes() {
+@@ -6478,6 +6602,12 @@ void server_routes::init_routes() {
                  server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                  task.id = rd.get_new_id();
                  decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
@@ -200,7 +216,7 @@ index f42369ad..52250d44 100644
                  tasks.push_back(std::move(task));
              } else {
                  for (const auto & question : questions) {
-@@ -6505,6 +6619,11 @@ void server_routes::init_routes() {
+@@ -6505,6 +6635,11 @@ void server_routes::init_routes() {
          }
  
          json answers = json::object();
@@ -212,7 +228,7 @@ index f42369ad..52250d44 100644
          int32_t n_tokens = 0;
          size_t i_result = 0;
          size_t i_score  = 0;
-@@ -6524,20 +6643,72 @@ void server_routes::init_routes() {
+@@ -6524,20 +6659,72 @@ void server_routes::init_routes() {
                  scores.push_back(result->scores);
                  n_tokens += result->n_tokens;
              }

@@ -27,6 +27,7 @@ class LlamaEndpoint:
         self.decider_url = decider_url.rstrip("/")
         self.main_model = main_model
         self.timeout = timeout
+        self._cluster_cfg: tuple[str, str, str] | None = None
         self.swat_dir = Path(swat_dir) if swat_dir else Path(os.environ.get("LLAMA_SWAT_DIR", "/tmp/precog_kv_ipc"))
         self.swat_dir.mkdir(parents=True, exist_ok=True)
         self.swat_token = swat_token or self._load_or_create_token()
@@ -86,20 +87,46 @@ class LlamaEndpoint:
                 main_port = port
         if not main_port or not dec_port:
             raise RuntimeError(f"Could not auto-discover child ports (main={main_port}, dec={dec_port})")
-        return cls(
+        ep = cls(
             main_url=f"http://127.0.0.1:{main_port}",
             decider_url=f"http://127.0.0.1:{dec_port}",
             swat_dir=swat_dir,
             main_model=main_model_id,
         )
+        ep._cluster_cfg = (cluster_url, main_model_id, decider_model_id)
+        return ep
+
+    def refresh_cluster_ports(self) -> bool:
+        """Re-discover active child llama-server ports after a cluster model reload."""
+        if not self._cluster_cfg:
+            return False
+        cluster_url, main_id, dec_id = self._cluster_cfg
+        fresh = self.from_cluster(
+            cluster_url=cluster_url, main_model_id=main_id, decider_model_id=dec_id, swat_dir=self.swat_dir,
+        )
+        changed = (fresh.main_url != self.main_url) or (fresh.decider_url != self.decider_url)
+        self.main_url = fresh.main_url
+        self.decider_url = fresh.decider_url
+        return changed
 
     def _post(self, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
         h = {"Content-Type": "application/json"}
         if headers:
             h.update(headers)
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=h)
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+        data = json.dumps(payload).encode("utf-8")
+        try:
+            req = urllib.request.Request(url, data=data, headers=h)
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception:
+            if self._cluster_cfg:
+                old_main, old_dec = self.main_url, self.decider_url
+                if self.refresh_cluster_ports():
+                    new_url = url.replace(old_main, self.main_url).replace(old_dec, self.decider_url)
+                    req = urllib.request.Request(new_url, data=data, headers=h)
+                    with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                        return json.loads(r.read().decode("utf-8"))
+            raise
 
     def swat(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         base = self.main_url if target == "main" else self.decider_url
@@ -148,8 +175,23 @@ class LlamaEndpoint:
             body["tools"] = tools
         if enable_thinking and reasoning_budget >= 0:
             body["reasoning_budget"] = reasoning_budget
-        out = self._post(f"{self.main_url}/v1/chat/completions", body)
+        out = self._post(f"{self.main_url}/v1/chat/completions", body, headers={"X-SWAT-Bypass": "1"})
         return out, time.monotonic() - t0
+
+    def passthrough_raw_chat(self, raw_body: bytes) -> tuple[int, str, bytes]:
+        """Forward a raw /v1/chat/completions request directly to Main with X-SWAT-Bypass: 1 (e.g., images)."""
+        headers = {"Content-Type": "application/json", "X-SWAT-Bypass": "1"}
+        url = f"{self.main_url}/v1/chat/completions"
+        try:
+            req = urllib.request.Request(url, data=raw_body, headers=headers)
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return r.status, r.headers.get("Content-Type", "application/json"), r.read()
+        except Exception:
+            if self._cluster_cfg and self.refresh_cluster_ports():
+                req = urllib.request.Request(f"{self.main_url}/v1/chat/completions", data=raw_body, headers=headers)
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    return r.status, r.headers.get("Content-Type", "application/json"), r.read()
+            raise
 
     def health(self) -> dict[str, Any]:
         res = {}
