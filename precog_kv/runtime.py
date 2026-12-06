@@ -55,20 +55,52 @@ def _tool_summary(t: dict[str, Any]) -> str:
     return f"{name}({', '.join(params)}): {desc}"
 
 
-def _decider_context(messages: list[dict[str, Any]], max_tool_chars: int = 2400) -> str:
-    trimmed = []
-    for m in messages:
-        if m.get("role") == "tool":
+def _decider_context(
+    messages: list[dict[str, Any]],
+    max_tool_chars: int = 2400,
+    max_system_chars: int = 400,
+    max_recent_messages: int = 10,
+) -> str:
+    """Build compact conversation state for the non-causal 4B Decider.
+
+    Huge agentic system prompts (e.g. 6k+ tokens of skills/memory) are trimmed because
+    non-causal Decider cannot reuse KV cache across turns and receives tool schemas via `criteria`.
+    """
+    sys_msgs = [m for m in messages if m.get("role") == "system"]
+    other_msgs = [m for m in messages if m.get("role") != "system"]
+    if len(other_msgs) > max_recent_messages:
+        other_msgs = other_msgs[-max_recent_messages:]
+
+    last_tool_idx = -1
+    for i in range(len(other_msgs) - 1, -1, -1):
+        if other_msgs[i].get("role") == "tool":
+            last_tool_idx = i
+            break
+
+    trimmed: list[dict[str, Any]] = []
+    if sys_msgs:
+        raw_sys = "\n".join(str(m.get("content", "")) for m in sys_msgs).strip()
+        if raw_sys:
+            if len(raw_sys) > max_system_chars:
+                raw_sys = raw_sys[:max_system_chars] + " ... [system prompt trimmed]"
+            trimmed.append({"role": "system", "content": raw_sys})
+
+    for idx, m in enumerate(other_msgs):
+        role = m.get("role")
+        if role == "tool":
             raw_c = str(m.get("content", ""))
-            if len(raw_c) > max_tool_chars:
+            limit = max_tool_chars if idx == last_tool_idx else min(600, max_tool_chars)
+            if len(raw_c) > limit:
                 c = (
-                    raw_c[:max_tool_chars]
-                    + f"\n[TRUNCATED: showing {max_tool_chars} of {len(raw_c)} chars — "
+                    raw_c[:limit]
+                    + f"\n[TRUNCATED: showing {limit} of {len(raw_c)} chars — "
                     + "call the tool again with next offset/page if more data is needed]"
                 )
             else:
                 c = raw_c
             trimmed.append(dict(m, content=c))
+        elif role == "assistant" and len(str(m.get("content", ""))) > 1600:
+            trimmed.append(dict(m, content=str(m.get("content", ""))[:1600] + " ..."))
         else:
             trimmed.append(m)
     return json.dumps({"conversation": trimmed}, ensure_ascii=False)
@@ -532,8 +564,16 @@ class PreCogKVRuntime:
         chosen = d["tool"]
         user_goal = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
 
-        # 1. If latest message is a large structured tool payload and Decider says no_tool -> Structured KV Mapper!
-        if chosen == "no_tool" and messages and messages[-1].get("role") == "tool":
+        # 1. If latest message is a large structured tool payload and Decider is CONFIDENT in no_tool
+        #    without needing medium/high reasoning -> Structured KV Mapper!
+        can_map = (
+            chosen == "no_tool"
+            and d["confident"]
+            and (not self.respect_reasoning or d["reasoning"] not in ("medium", "high"))
+            and bool(messages)
+            and messages[-1].get("role") == "tool"
+        )
+        if can_map:
             t_txt = str(messages[-1].get("content", ""))
             t_cnt = len(self.ep.tokenize("main", t_txt))
             is_struct, gate_reason = is_structured_payload(t_txt, t_cnt)
