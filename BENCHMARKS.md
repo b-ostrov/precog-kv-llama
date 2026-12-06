@@ -66,6 +66,31 @@ Verified live on the same Mac+Spark RDMA cluster immediately after shipping **Tr
 | `C06` | `mcp_chain` | MISS (stopped after 1st `find_places`) | **PASS (`U Karlova Mostu`, 175 m)** | `precog_projector` → `reasoning_aware_main` → `precog_mapper` → `precog_mapper` |
 | `C11` | `mcp_chain` | MISS (**102.8s** 6× `get_weather` loop!) | **PASS (`39.60s` · 2.6× faster!)** | `reasoning_aware_main` → `precog_mapper` |
 
+### 2C. Post-Transport-v2 Stratified Live RDMA Slice (`N = 28` Across All 8 Tracks)
+
+After shipping **Transport v2** in `server-swat.h` and `respect_reasoning=True` in `precog_kv/runtime.py`, we re-measured a stratified **28-task live slice** (3–4 tasks per track across all 8 tracks, warm `prefix_cache` at `13,772` tokens) directly against the exact same 28 tasks from the `N=250` sweep:
+
+| Mode (Same 28 Stratified Tasks) | Pass Rate | Avg Compute | Speedup vs Think | Avg Main GPU | Avg Think Tok |
+|---|---:|---:|---:|---:|---:|
+| **`PreCogKV 1.0` (Transport v2)** | **26 / 28 (92.9%)** | **8.04s** | **2.80×** *(1.40× vs v1)* | **5.75s (3.92× less)** | **24.4 (14.7× less)** |
+| `PreCogKV 1.0` *(Transport v1 base)* | 25 / 28 (89.3%) | 11.22s | 2.01× | 7.65s | 9.3 |
+| `decider_main_text` | 27 / 28 (96.4%) | 12.62s | 1.79× | 11.36s | 33.1 |
+| `main_think` | 28 / 28 (100.0%) | 22.55s | 1.00× | 22.55s | 359.7 |
+
+**Per-Track Transport v2 Calibration to Full `N = 250` (`1.53× → 1.95×` Overall):**
+
+| Track | Slice v1 → v2 Compute | Measured `v2/v1` | Calibrated `N=250` v2 Compute | Calibrated Speedup vs Think |
+|---|---:|---:|---:|---:|
+| 1. Live MCP Single-Tool (`4/4`) | 13.92s → **13.19s** | 0.947× | **12.52s** | **2.72×** *(was 2.58×)* |
+| 2. Live MCP Multi-Step (`4/4`) | 40.84s → **21.77s** | 0.533× | **13.35s** | **2.22×** *(was 1.18×)* |
+| 3. Long Struct Data (`4/4`) | 8.73s → **6.41s** | 0.733× | **5.26s** | **1.56×** *(was 1.14×)* |
+| 4. Long Prose RAG (`3/3`) | 10.19s → 10.75s | 1.055× | 7.34s | **1.16×** |
+| 5. Pure Non-Tool Reasoning | 1.47s → **1.37s** | 0.932× | **1.27s** | 0.98× |
+| 6. Zero-Shot New Tools (`3/3`) | 2.77s → **2.59s** | 0.934× | **2.65s** | 0.85× |
+| 7. Anti-Loop / Stop (`3/3`) | 3.25s → **3.19s** | 0.980× | **2.96s** | **1.25×** |
+| 8. Prompt-Injection (`3/3`) | 1.85s → **1.54s** | 0.831× | **1.56s** | **1.26×** *(was 1.05×)* |
+| **Weighted Overall (`N = 250`)** | 11.22s → **8.04s** | **0.717×** | **6.21s** *(vs 12.15s think)* | **1.95×** *(was 1.53×)* |
+
 ---
 
 ## 3. 7-Scenario Heavy MCP Episode A/B Battle (`7 / 7 = 100%`)

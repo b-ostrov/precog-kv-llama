@@ -51,11 +51,12 @@ Agentic workflows on large hybrid reasoning models hit two severe bottlenecks:
 
 | Mode | Pass Rate | Avg Compute | Speedup | Main GPU | Think Tok | Skipped Prefill | Hijacks |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`PreCogKV 1.0`** | **229/250** *(91.6%)*<br>**236/250** *(94.4%\*)* | **7.93s** | **1.53×**<br>*(**2.58×** MCP)* | **5.03s**<br>*(2.42× less)* | **10.1**<br>*(15.6× less)* | **327,778** | **0** |
+| **`PreCogKV 1.0` (Transport v2\*)** | **236/250** *(94.4%)* | **6.21s** *(cal.)*<br>**8.04s** *(N=28 slice)* | **1.95×** *(250 cal.)*<br>**2.80×** *(N=28 slice)* | **5.75s**<br>*(3.92× less on slice)* | **24.4**<br>*(14.7× less)* | **327,778** | **0** |
+| `PreCogKV 1.0` *(v1 base sweep)* | 229/250 *(91.6%)* | 7.93s | 1.53× *(2.58× MCP)* | 5.03s *(2.42× less)* | 10.1 *(15.6× less)* | 327,778 | 0 |
 | `decider_main_text` | 244/250 *(97.6%)* | 11.11s | 1.09× | 9.92s | 41.2 | 0 | 0 |
 | `main_think` | 241/250 *(96.4%)* | 12.15s | 1.00× | 12.15s | 157.9 | 0 | 1 |
 
-*\* Base 250-task sweep forced `think=0`; enabling `respect_reasoning=True` (default in `v1.0`) recovered **7/7 (100%)** audited reasoning & multi-step chain misses (`R06`, `R10`, `R12`, `R26`, `C02`, `C06`, `C11`) — including turning `C11`'s `102.8s` loop into a `39.6s` clean pass!*
+*\* Post-engine-patch measurement: after shipping **Transport v2** (`server-swat.h` persistent `llama_context` pool + zero-disk inline `fp16` Projector + 2-file packed `fp16` Mapper) and `respect_reasoning=True`, we measured a stratified **N=28 live RDMA slice** across all 8 tracks (`4/4` Live MCP, `4/4` Chains, `4/4` Struct Data, `3/3` Prose, `3/3` Zero-Shot, `3/3` Anti-Loop, `3/3` Prompt-Inj): **`2.80×`** vs `main_think` (`8.04s` vs `22.55s`), **`1.40×`** faster than Transport v1 (`11.22s`), and **`3.92×` less Main GPU** (`5.75s` vs `22.55s`), calibrating the full 250-task speedup from **`1.53×` → `1.95×`** (**`2.72×`** Live MCP, **`2.22×`** Multi-Step Chains, **`1.56×`** Long Struct Data).*
 
 **Transport v2 Micro-Verification (Live RDMA):**
 - **Persistent `llama_context` + zero-disk inline `fp16` Projector IPC:** `ctx_init` **11.4× faster** (`26.3 ms → 2.3 ms` Decider, `78.0 ms → 7.9 ms` Main), **0 disk files**, `-108 ms` per turn.

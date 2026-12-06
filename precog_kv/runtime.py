@@ -469,7 +469,7 @@ class PreCogKVRuntime:
         if self.respect_reasoning and (
             not d["confident"]
             or d["reasoning"] in ("medium", "high")
-            or (d["reasoning"] == "low" and not tools)
+            or (d["reasoning"] == "low" and chosen == "no_tool")
         ):
             budget = REASONING_BUDGETS.get(d["reasoning"], 256) if d["confident"] else -1
             out, s_main = self.ep.chat_completions(
