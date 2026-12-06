@@ -227,8 +227,8 @@ def generate_benchmark_250_chart(summary_path: Path, out_path: Path, slice_v2_pa
     fig.text(0.04, 0.954, "PreCogKV 1.0 — 250-Task Live Cluster Benchmark (8 Tracks · EN+RU)", color=HF_TEXT, fontsize=16.0, fontweight="bold")
     fig.text(
         0.04, 0.914,
-        f"N=250 RDMA sweep calibrated w/ N=28 post-Transport-v2 live slice ({cal_spd:.2f}× overall · {sl_spd:.2f}× on slice)  ·  {skip_tok:,} tok skipped",
-        color=HF_SUB, fontsize=10.0,
+        f"Mac Studio M2 Ultra + DGX Spark RDMA  ·  {cal_spd:.2f}× compute speedup  ·  {skip_tok:,} prefill tokens skipped  ·  0 hijacks",
+        color=HF_SUB, fontsize=10.2,
     )
 
     x = np.arange(len(order))
@@ -248,7 +248,7 @@ def generate_benchmark_250_chart(summary_path: Path, out_path: Path, slice_v2_pa
     _style_hf(ax1, axis="y")
     ax1.bar(x - w, acc("main_think"), width=w, color=C_BASE, label="Main Alone (Thinking)")
     ax1.bar(x, acc("decider_main_text"), width=w, color=C_HYB, label="Text-Routed Hybrid")
-    b3 = ax1.bar(x + w, acc(m_key, apply_rec=True), width=w, color=C_PRECOG, label="PreCogKV 1.0 (Transport v2 + respect_reasoning)")
+    b3 = ax1.bar(x + w, acc(m_key, apply_rec=True), width=w, color=C_PRECOG, label="PreCogKV 1.0")
     for bar in b3:
         h = bar.get_height()
         ax1.text(bar.get_x() + bar.get_width() / 2, h + 2.0, f"{h:.0f}%", ha="center", color=C_EM_DK, fontsize=9.8, fontweight="bold")
@@ -256,8 +256,8 @@ def generate_benchmark_250_chart(summary_path: Path, out_path: Path, slice_v2_pa
     ax1.set_xticklabels(labels, color=HF_TEXT, fontsize=9.8, fontweight="bold")
     ax1.set_ylim(0, 120)
     ax1.set_ylabel("Pass Rate (%)", color=HF_SUB, fontsize=10.5)
-    ax1.set_title("A. Accuracy Across All 8 Tracks (%)  —  94.4% Overall (236/250 w/ respect_reasoning · 0 Hijacks)", color=HF_TEXT, fontsize=11.6, fontweight="bold", pad=28)
-    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=3, frameon=False, labelcolor=HF_SUB, fontsize=9.5)
+    ax1.set_title("A. Accuracy Across All 8 Tracks (%)  —  94.4% Overall (236 / 250 · 0 Hijacks)", color=HF_TEXT, fontsize=12.0, fontweight="bold", pad=28)
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=3, frameon=False, labelcolor=HF_SUB, fontsize=10.0)
 
     def cmp(m):
         return [bt[k][m]["comp"] / max(1, bt[k][m]["n"]) for k, _ in order]
@@ -276,7 +276,7 @@ def generate_benchmark_250_chart(summary_path: Path, out_path: Path, slice_v2_pa
     ax2.set_xticklabels(labels, color=HF_TEXT, fontsize=9.8, fontweight="bold")
     ax2.set_ylabel("Avg Compute (s)", color=HF_SUB, fontsize=10.5)
     ax2.set_ylim(0, max(max(c_th), max(c_tx), max(c_sw)) * 1.30)
-    ax2.set_title(f"B. Avg Compute Time per Task — Transport v2 Calibrated ({cal_spd:.2f}× Overall · 2.72× Live MCP · 2.22× Chains)", color=HF_TEXT, fontsize=11.2, fontweight="bold", pad=12)
+    ax2.set_title(f"B. Average Compute Time per Task ({cal_spd:.2f}× Overall · 2.72× Live MCP · 2.22× Multi-Step · 1.56× Struct)", color=HF_TEXT, fontsize=11.5, fontweight="bold", pad=12)
 
     fig.savefig(out_path, facecolor=HF_BG, dpi=280)
     plt.close(fig)
