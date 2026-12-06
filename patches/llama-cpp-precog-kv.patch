@@ -1,0 +1,1592 @@
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 18e3413b..272591d2 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -106,6 +106,7 @@ public:
+ 
+     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
+     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
++    void mark_idx_stale(llama_seq_id seq_id, llama_pos p0) { mem_idx_stale_set(seq_id, p0); }
+ 
+ private:
+     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f42369ad..f5afad15 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -29,6 +29,9 @@
+ #include <random>
+ #include <utility>
+ #include <fstream>
++#include <set>
++#include "server-swat.h"
++#include <cpp-httplib/httplib.h>
+ 
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+@@ -2807,6 +2810,19 @@ private:
+         }
+ 
+         switch (task.type) {
++            case SERVER_TASK_TYPE_SWAT:
++                try {
++                    auto result = std::make_unique<server_task_result_slots>();
++                    result->id = task.id;
++                    result->slots_data = swat_experiment::run(model_tgt, params_base, task.swat_request);
++                    queue_results.send(std::move(result));
++                } catch (const std::exception & e) {
++                    auto result = std::make_unique<server_task_result_error>();
++                    result->id = task.id;
++                    result->err_msg = e.what();
++                    queue_results.send(std::move(result));
++                }
++                break;
+             case SERVER_TASK_TYPE_COMPLETION:
+             case SERVER_TASK_TYPE_INFILL:
+             case SERVER_TASK_TYPE_EMBEDDING:
+@@ -6157,6 +6173,29 @@ void server_routes::init_routes() {
+ 
+     this->post_chat_completions = [this](const server_http_req & req) {
+         auto res = create_response();
++        const auto swat_root = swat_experiment::root_dir();
++        if (!swat_root.empty()) {
++            std::ifstream input(swat_root + "/.authorization.json");
++            const std::string text((std::istreambuf_iterator<char>(input)), {});
++            const auto config = json::parse(text);
++            const auto alias = config.value("ui_model", std::string());
++            if (config.value("ui_enabled", false) && params.model_alias.count(alias)) {
++                httplib::Client client("127.0.0.1", 18096);
++                client.set_connection_timeout(5, 0);
++                client.set_read_timeout(600, 0);
++                const httplib::Headers headers = {{"X-SWAT-Token", config.at("token").get<std::string>()}};
++                const auto reply = client.Post("/v1/chat/completions", headers, req.body, "application/json");
++                if (!reply) {
++                    res->error(format_error_response("SWAT UI bridge is unavailable; no unpatched response was generated", ERROR_TYPE_SERVER));
++                    return res;
++                }
++                res->status = reply->status;
++                res->content_type = reply->get_header_value("Content-Type");
++                res->data = reply->body;
++                res->headers["X-SWAT-Applied"] = reply->get_header_value("X-SWAT-Applied");
++                return res;
++            }
++        }
+         std::vector<raw_buffer> files;
+         json body = json::parse(req.body);
+         json body_parsed = oaicompat_chat_params_parse(
+@@ -6452,6 +6491,36 @@ void server_routes::init_routes() {
+         return res;
+     };
+ 
++    this->post_swat = [this](const server_http_req & req) {
++        auto res = create_response();
++        if (!swat_experiment::authorized(req)) {
++            res->error(format_error_response("SWAT experiment is disabled", ERROR_TYPE_NOT_SUPPORTED));
++            return res;
++        }
++        const auto swat_body = json::parse(req.body);
++        if (swat_body.value("op", std::string()) == "parse_chat" || swat_body.value("op", std::string()) == "prepare_chat") {
++            std::vector<raw_buffer> files;
++            auto chat_body = swat_body.at("chat");
++            auto data = oaicompat_chat_params_parse(chat_body, meta->chat_params, files);
++            if (swat_body.value("op", std::string()) == "prepare_chat") { res->ok(data); return res; }
++            auto parsed_params = server_schema::eval_llama_cmpl_schema(
++                ctx_server.vocab, params, meta->logit_bias_eog, data);
++            auto message = common_chat_parse(swat_body.at("text").get<std::string>(), false, parsed_params.chat_parser_params);
++            res->ok({{"message", message.to_json_oaicompat()}});
++            return res;
++        }
++        server_task task(SERVER_TASK_TYPE_SWAT);
++        task.id = res->rd.get_new_id();
++        task.swat_request = json::parse(req.body);
++        std::vector<server_task> tasks;
++        tasks.push_back(std::move(task));
++        res->rd.post_tasks(std::move(tasks));
++        auto results = res->rd.wait_for_all(req.should_stop);
++        if (results.error) res->error(results.error->to_json());
++        else if (!results.is_terminated && !results.results.empty()) res->ok(results.results[0]->to_json());
++        return res;
++    };
++
+     this->post_systemone = [this](const server_http_req & req) {
+         auto res = create_response();
+         const auto & decision = ctx_server.decision;
+@@ -6462,6 +6531,16 @@ void server_routes::init_routes() {
+ 
+         const json body = json::parse(req.body);
+         const auto questions = decision.parse_questions(body);
++        const bool binary_choice = req.get_param("binary", "0") == "1";
++        const bool binary_compact = req.get_param("binary", "0") == "2";
++        if (binary_choice && (questions.size() != 1 || questions[0].type != SERVER_DECISION_QUESTION_CHOICE)) {
++            res->error(format_error_response("binary decisions require one choice question", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        if (binary_compact && questions.size() > 255) {
++            res->error(format_error_response("compact decisions support at most 255 questions", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
+ 
+         std::vector<raw_buffer> files;
+         const json state = decision.parse_state(body, files);
+@@ -6505,6 +6584,11 @@ void server_routes::init_routes() {
+         }
+ 
+         json answers = json::object();
++        std::string compact;
++        if (binary_compact) {
++            compact.push_back(2);
++            compact.push_back(static_cast<char>(questions.size()));
++        }
+         int32_t n_tokens = 0;
+         size_t i_result = 0;
+         size_t i_score  = 0;
+@@ -6524,9 +6608,27 @@ void server_routes::init_routes() {
+                 scores.push_back(result->scores);
+                 n_tokens += result->n_tokens;
+             }
++            if (binary_choice) {
++                const uint8_t index = decision.input_choice_index(question, body.at("questions").at(question.id), decision.select_choice_index(question, scores, 0.7));
++                res->content_type = "application/octet-stream";
++                res->status = 200;
++                res->data.assign(1, static_cast<char>(index));
++                return res;
++            }
++            if (binary_compact) {
++                decision.append_compact_answer(compact, question, body.at("questions").at(question.id), scores);
++                continue;
++            }
+             answers[question.id] = decision.format_answer(question, scores);
+         }
+ 
++        if (binary_compact) {
++            res->content_type = "application/octet-stream";
++            res->status = 200;
++            res->data = std::move(compact);
++            return res;
++        }
++
+         res->ok(json{
+             {"model",   meta->model_name},
+             {"answers", answers},
+@@ -6538,6 +6640,31 @@ void server_routes::init_routes() {
+         return res;
+     };
+ 
++    this->post_decision_effort = [this](const server_http_req & req) -> server_http_res_ptr {
++        if (req.body.empty() || req.body.size() > 8192) {
++            auto res = create_response();
++            res->error(format_error_response("decision state must contain 1 to 8192 bytes", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        const json body = {
++            {"state", req.body},
++            {"questions", {{"effort", {
++                {"type", "choice"},
++                {"instructions", "Какой минимальный уровень рассуждения нужен рабочей модели, чтобы выполнить задачу надёжно? Учитывай зависимые шаги, неоднозначность и проверку результата."},
++                {"criteria", {
++                    {"low", "Простой ответ, краткий поиск или одно понятное действие"},
++                    {"medium", "Несколько последовательных шагов, нужно проверить промежуточный результат"},
++                    {"high", "Сложная диагностика, проектирование, отладка или анализ нескольких причин"},
++                }},
++            }}}},
++        };
++        auto params_binary = req.params;
++        params_binary["binary"] = "1";
++        const std::string body_json = safe_json_to_str(body);
++        server_http_req req_binary{params_binary, req.headers, req.path, req.query_string, body_json, {}, req.should_stop};
++        return post_systemone(req_binary);
++    };
++
+     this->get_lora_adapters = [this](const server_http_req & req) {
+         auto res = create_response();
+ 
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 7fe00353..23c1fbec 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -154,6 +154,8 @@ struct server_routes {
+     server_http_context::handler_t post_embeddings_oai;
+     server_http_context::handler_t post_rerank;
+     server_http_context::handler_t post_systemone;
++    server_http_context::handler_t post_swat;
++    server_http_context::handler_t post_decision_effort;
+     server_http_context::handler_t get_lora_adapters;
+     server_http_context::handler_t post_lora_adapters;
+ 
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 0a106a6d..26066d86 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -17,6 +17,7 @@ enum server_task_type {
+     SERVER_TASK_TYPE_EMBEDDING,
+     SERVER_TASK_TYPE_RERANK,
+     SERVER_TASK_TYPE_DECISION,
++    SERVER_TASK_TYPE_SWAT,
+     SERVER_TASK_TYPE_INFILL,
+     SERVER_TASK_TYPE_CANCEL,
+     SERVER_TASK_TYPE_CONTROL,
+@@ -163,6 +164,7 @@ struct server_task {
+     std::vector<raw_buffer> cli_files;
+ 
+     server_task_type type;
++    json swat_request;
+ 
+     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
+     struct slot_action {
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index d6a96842..4a46dd9c 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -265,6 +265,7 @@ int llama_server(common_params & params, int argc, char ** argv, server_child &
+         ctx_http.get ("/skills",               ex_wrapper(models_routes->get_skills));
+         ctx_http.get ("/sessions/:id",         ex_wrapper(models_routes->get_session));
+         ctx_http.del ("/sessions/:id",         ex_wrapper(models_routes->del_session));
++        ctx_http.get ("/decider-tools/recent", ex_wrapper(models_routes->get_decider_tools_recent));
+         ctx_http.get ("/ui-sync",              ex_wrapper(models_routes->get_ui_sync));
+         ctx_http.post("/ui-sync",              ex_wrapper(models_routes->post_ui_sync));
+     }
+@@ -298,6 +299,10 @@ int llama_server(common_params & params, int argc, char ** argv, server_child &
+     ctx_http.post("/v1/systemone",             ex_wrapper(routes.post_systemone));
+     // the same handler under the name of the Perplexity Decisions API (pplx-decider)
+     ctx_http.post("/v1/decisions",             ex_wrapper(routes.post_systemone));
++    ctx_http.post("/internal/swat",            ex_wrapper(routes.post_swat));
++    if (!is_router_server) {
++        ctx_http.post("/internal/decision-effort", ex_wrapper(routes.post_decision_effort));
++    }
+     ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
+     ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
+     ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
+diff --git a/tools/server/server-swat.h b/tools/server/server-swat.h
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/tools/server/server-swat.h
+@@ -0,0 +1,1328 @@
++#pragma once
++
++#include "../../src/llama-context.h"
++#include "../../src/llama-memory-hybrid.h"
++#include "../../src/llama-memory-hybrid-idx.h"
++#include "../../src/llama-kv-cache.h"
++#include "ggml-backend.h"
++#include <cmath>
++#include <cstring>
++#include <chrono>
++#include <mutex>
++
++namespace swat_experiment {
++constexpr int tail = 28;
++constexpr int width = 512;
++
++static std::string root_dir() {
++    if (const char * value = std::getenv("LLAMA_SWAT_DIR")) return value;
++    const std::string local = "/tmp/precog_kv_ipc";
++    return std::filesystem::exists(local + "/.authorization.json") ? local : std::string();
++}
++
++static bool authorized(const server_http_req & req) {
++    try {
++        const auto root = root_dir();
++        if (root.empty()) return false;
++        std::ifstream input(root + "/.authorization.json");
++        std::string text((std::istreambuf_iterator<char>(input)), {});
++        auto config = json::parse(text);
++        const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++        if (config.at("expires").get<int64_t>() <= now) return false;
++        const auto expected = config.at("token").get<std::string>();
++        if (expected.size() < 64) return false;
++        for (const auto & header : req.headers) {
++            auto name = header.first;
++            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
++            if (name == "x-swat-token") return header.second == expected;
++        }
++    } catch (...) {}
++    return false;
++}
++
++static void write_f32(const std::filesystem::path & path, const std::vector<float> & v) {
++    std::ofstream f(path, std::ios::binary);
++    f.write(reinterpret_cast<const char *>(v.data()), v.size() * sizeof(float));
++    if (!f) throw std::runtime_error("SWAT write failed");
++}
++
++static void write_f16(const std::filesystem::path & path, const std::vector<float> & v) {
++    std::vector<ggml_fp16_t> h(v.size());
++    ggml_fp32_to_fp16_row(v.data(), h.data(), int64_t(v.size()));
++    std::ofstream f(path, std::ios::binary);
++    f.write(reinterpret_cast<const char *>(h.data()), h.size() * sizeof(ggml_fp16_t));
++    if (!f) throw std::runtime_error("SWAT f16 write failed");
++}
++
++static std::string b64_encode(const uint8_t * data, size_t len) {
++    static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    std::string out;
++    out.reserve(((len + 2) / 3) * 4);
++    for (size_t i = 0; i < len; i += 3) {
++        const uint32_t v = (uint32_t(data[i]) << 16) |
++                           (i + 1 < len ? uint32_t(data[i + 1]) << 8 : 0u) |
++                           (i + 2 < len ? uint32_t(data[i + 2]) : 0u);
++        out.push_back(tbl[(v >> 18) & 63]);
++        out.push_back(tbl[(v >> 12) & 63]);
++        out.push_back(i + 1 < len ? tbl[(v >> 6) & 63] : '=');
++        out.push_back(i + 2 < len ? tbl[v & 63] : '=');
++    }
++    return out;
++}
++
++static std::vector<uint8_t> b64_decode(const std::string & in) {
++    static const auto dec = []() {
++        std::array<int8_t, 256> t;
++        t.fill(-1);
++        const char * tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++        for (int i = 0; i < 64; ++i) t[uint8_t(tbl[i])] = int8_t(i);
++        return t;
++    }();
++    std::vector<uint8_t> out;
++    out.reserve((in.size() / 4) * 3);
++    int val = 0, valb = -8;
++    for (unsigned char c : in) {
++        if (c == '=' || c == '\r' || c == '\n' || c == ' ') continue;
++        const int8_t d = dec[c];
++        if (d < 0) throw std::runtime_error("SWAT invalid base64 payload");
++        val = (val << 6) + d;
++        valb += 6;
++        if (valb >= 0) {
++            out.push_back(uint8_t((val >> valb) & 0xFF));
++            valb -= 8;
++        }
++    }
++    return out;
++}
++
++static std::vector<uint8_t> read_binary_file(const std::filesystem::path & path) {
++    if (std::filesystem::is_symlink(path)) throw std::runtime_error("SWAT symlinks are not allowed");
++    const auto sz = std::filesystem::file_size(path);
++    std::vector<uint8_t> buf(sz);
++    std::ifstream f(path, std::ios::binary);
++    f.read(reinterpret_cast<char *>(buf.data()), sz);
++    if (!f) throw std::runtime_error("SWAT binary read failed");
++    return buf;
++}
++
++struct attention_capture {
++    bool active = false;
++    int replay = 128;
++    int queries = 16;
++    bool q_only = false;   // 2026-11-19: Q + mask only (long prompts; K/V of the document are captured elsewhere)
++    int layers = 0;
++    std::filesystem::path dir;
++    json metadata = json::array();
++    std::string error;
++    // 2026-11-22: sparse-attention indexer of the last query positions (mapper block-selection loss):
++    // "indexer_q-<il>" [idx_dim, n_idx_head, n_tokens] (normed, roped) and "indexer_score-<il>" [n_pool, n_tokens]
++    bool indexer = false;
++    json indexer_metadata = json::array();
++    // 2026-11-22 (plan item 22): Main's queries at chosen DOCUMENT positions during the prefill ("attention_doc_positions"):
++    // attention Q + mask rows and indexer q + score rows of those positions, per prefill chunk
++    std::vector<int> doc_pos;
++    bool doc_active = false;
++    int chunk_start = 0, chunk_len = 0, doc_layers = 0;
++    json doc_metadata = json::array();
++};
++
++static json attention_tensor(ggml_tensor * t, const std::filesystem::path & dir, const std::string & name, int axis, int queries) {
++    constexpr size_t cap = 64 * 1024 * 1024;
++    if (!t || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_Q8_0)) throw std::runtime_error("unsupported attention tensor type");
++    size_t elements = 1;
++    for (int i = 0; i < 4; ++i) {
++        if (t->ne[i] < 1 || t->ne[i] > 16384 || elements > cap / sizeof(float) / t->ne[i]) throw std::runtime_error("attention tensor exceeds bounds");
++        elements *= t->ne[i];
++    }
++    if (t->ne[0] % ggml_blck_size(t->type) || t->nb[0] != ggml_type_size(t->type)) throw std::runtime_error("unsupported attention row layout");
++    size_t span = ggml_row_size(t->type, t->ne[0]);
++    for (int i = 1; i < 4; ++i) {
++        if (t->nb[i] > cap || (t->nb[i] && size_t(t->ne[i] - 1) > (cap - span) / t->nb[i])) throw std::runtime_error("attention stride exceeds bounds");
++        span += (t->ne[i] - 1) * t->nb[i];
++    }
++    if (axis >= 0 && (axis < 1 || axis > 2 || t->ne[axis] < queries)) throw std::runtime_error("invalid attention query axis");
++    std::vector<uint8_t> raw(span);
++    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
++    std::array<int64_t, 4> ne = {t->ne[0], t->ne[1], t->ne[2], t->ne[3]};
++    const int64_t begin = axis < 0 ? 0 : ne[axis] - queries;
++    if (axis >= 0) ne[axis] = queries;
++    std::vector<float> packed(size_t(ne[0]) * ne[1] * ne[2] * ne[3]);
++    const auto traits = ggml_get_type_traits(t->type);
++    size_t target = 0;
++    for (int64_t i3 = 0; i3 < ne[3]; ++i3) for (int64_t i2 = 0; i2 < ne[2]; ++i2) for (int64_t i1 = 0; i1 < ne[1]; ++i1) {
++        const size_t offset = i3 * t->nb[3] + (i2 + (axis == 2 ? begin : 0)) * t->nb[2] + (i1 + (axis == 1 ? begin : 0)) * t->nb[1];
++        if (t->type == GGML_TYPE_F32) std::memcpy(packed.data() + target, raw.data() + offset, ne[0] * sizeof(float));
++        else {
++            if (!traits->to_float) throw std::runtime_error("attention dequantizer unavailable");
++            traits->to_float(raw.data() + offset, packed.data() + target, ne[0]);
++        }
++        target += ne[0];
++    }
++    if (std::filesystem::is_symlink(dir / (name + ".f32"))) throw std::runtime_error("attention output symlinks are not allowed");
++    write_f32(dir / (name + ".f32"), packed);
++    return {{"file", name + ".f32"}, {"ne", json::array({ne[0], ne[1], ne[2], ne[3]})}, {"original_ne", json::array({t->ne[0], t->ne[1], t->ne[2], t->ne[3]})},
++        {"original_nb", json::array({t->nb[0], t->nb[1], t->nb[2], t->nb[3]})}, {"source_type", ggml_type_name(t->type)},
++        {"query_axis", axis}, {"query_begin", begin}, {"storage", "packed f32; dim0 fastest"}};
++}
++
++// rows `rows` (indices along `axis`, 1 or 2) of a tensor -> packed f32 file
++static json attention_rows(ggml_tensor * t, const std::filesystem::path & dir, const std::string & name, int axis, const std::vector<int> & rows) {
++    constexpr size_t cap = 256 * 1024 * 1024;
++    if (!t || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16)) throw std::runtime_error("unsupported doc-query tensor type " + name);
++    if (axis < 1 || axis > 2 || t->nb[0] != ggml_type_size(t->type) || t->ne[3] != 1) throw std::runtime_error("unsupported doc-query layout " + name);
++    for (int r : rows) if (r < 0 || r >= t->ne[axis]) throw std::runtime_error("doc-query row out of range " + name);
++    const int other = axis == 1 ? 2 : 1;
++    size_t span = ggml_row_size(t->type, t->ne[0]);
++    for (int i = 1; i < 3; ++i) span += (t->ne[i] - 1) * t->nb[i];
++    if (span > cap) throw std::runtime_error("doc-query tensor exceeds bounds " + name);
++    std::vector<uint8_t> raw(span);
++    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
++    const auto traits = ggml_get_type_traits(t->type);
++    std::vector<float> packed(size_t(t->ne[0]) * t->ne[other] * rows.size());
++    size_t target = 0;
++    // order: [row][other][ne0] (ne0 fastest)
++    for (int r : rows) for (int64_t j = 0; j < t->ne[other]; ++j) {
++        const size_t offset = size_t(r) * t->nb[axis] + size_t(j) * t->nb[other];
++        if (t->type == GGML_TYPE_F32) std::memcpy(packed.data() + target, raw.data() + offset, t->ne[0] * sizeof(float));
++        else traits->to_float(raw.data() + offset, packed.data() + target, t->ne[0]);
++        target += t->ne[0];
++    }
++    if (std::filesystem::is_symlink(dir / (name + ".f32"))) throw std::runtime_error("attention output symlinks are not allowed");
++    write_f32(dir / (name + ".f32"), packed);
++    return {{"file", name + ".f32"}, {"ne", json::array({t->ne[0], t->ne[other], int64_t(rows.size())})}, {"storage", "packed f32 [rows][other axis][ne0]"},
++            {"axis", axis}, {"source_type", ggml_type_name(t->type)}};
++}
++
++static bool capture_attention(ggml_tensor * t, bool ask, void * data) {
++    auto & f = *static_cast<attention_capture *>(data);
++    if (f.doc_active) {
++        std::vector<int> local, absolute;
++        for (int p : f.doc_pos) if (p >= f.chunk_start && p < f.chunk_start + f.chunk_len) { local.push_back(p - f.chunk_start); absolute.push_back(p); }
++        const char * kind = nullptr; int il = -1; char * end = nullptr;
++        if (std::strncmp(t->name, "indexer_q-", 10) == 0) { il = int(std::strtol(t->name + 10, &end, 10)); if (end && *end == 0 && end != t->name + 10) kind = "DIQ"; }
++        else if (std::strncmp(t->name, "indexer_score-", 14) == 0) { il = int(std::strtol(t->name + 14, &end, 10)); if (end && *end == 0 && end != t->name + 14) kind = "DIS"; }
++        const bool fa = t->op == GGML_OP_FLASH_ATTN_EXT;
++        if ((!kind && !fa) || (kind && il > 47)) return ask ? false : true;
++        if (fa && !ask) ++f.doc_layers;   // count every attention op of the chunk (layer = 3 + 4*index)
++        if (local.empty()) return ask ? false : true;
++        if (ask) return true;
++        if (!f.error.empty()) return true;
++        try {
++            const std::string tag = "-c" + std::to_string(f.chunk_start);
++            if (kind) {
++                const int axis = kind[2] == 'Q' ? 2 : 1;
++                if (t->ne[axis] < f.chunk_len) throw std::runtime_error(std::string("unsupported doc indexer geometry ") + t->name);
++                f.doc_metadata.push_back({{"layer", il}, {"kind", kind}, {"chunk_start", f.chunk_start}, {"positions", absolute},
++                    {"tensor", attention_rows(t, f.dir, std::string(kind) + "-" + std::to_string(il) + tag, axis, local)}});
++            } else {
++                const int layer = 3 + 4 * (f.doc_layers - 1);
++                auto q = t->src[0]; auto mask = t->src[3];
++                if (!q || !mask || q->ne[0] != 256 || q->ne[1] != f.chunk_len || q->ne[2] != 24 || mask->ne[1] < f.chunk_len) throw std::runtime_error("unsupported doc attention geometry");
++                f.doc_metadata.push_back({{"layer", layer}, {"kind", "DQ"}, {"chunk_start", f.chunk_start}, {"positions", absolute},
++                    {"scale", ((const float *) t->op_params)[0]}, {"tensor", attention_rows(q, f.dir, "DQ-" + std::to_string(layer) + tag, 1, local)}});
++                f.doc_metadata.push_back({{"layer", layer}, {"kind", "DM"}, {"chunk_start", f.chunk_start}, {"positions", absolute},
++                    {"n_kv", mask->ne[0]}, {"tensor", attention_rows(mask, f.dir, "DM-" + std::to_string(layer) + tag, 1, local)}});
++            }
++        } catch (const std::exception & e) { f.error = e.what(); }
++        return true;
++    }
++    if (f.active && f.indexer) {
++        const char * kind = nullptr; int il = -1;
++        // exact names only: views of these nodes inherit the name with a suffix such as " (reshaped)"
++        char * end = nullptr;
++        if (std::strncmp(t->name, "indexer_q-", 10) == 0) { il = int(std::strtol(t->name + 10, &end, 10)); if (end && *end == 0 && end != t->name + 10) kind = "IQ"; }
++        else if (std::strncmp(t->name, "indexer_score-", 14) == 0) { il = int(std::strtol(t->name + 14, &end, 10)); if (end && *end == 0 && end != t->name + 14) kind = "IS"; }
++        if (kind) {
++            if (il > 47) return ask ? false : true;   // MTP head layers: not part of the 12 captured layers
++            if (ask) return true;
++            if (!f.error.empty()) return true;
++            try {
++                const int axis = kind[1] == 'Q' ? 2 : 1;
++                if (il < 0 || t->ne[axis] != f.replay) throw std::runtime_error(std::string("unsupported indexer geometry ") + t->name);
++                f.indexer_metadata.push_back({{"layer", il}, {"kind", kind},
++                    {"tensor", attention_tensor(t, f.dir, std::string(kind) + "-" + std::to_string(il), axis, f.queries)}});
++            } catch (const std::exception & e) { f.error = e.what(); }
++            return true;
++        }
++    }
++    if (!f.active || t->op != GGML_OP_FLASH_ATTN_EXT) return ask ? false : true;
++    if (ask) return true;
++    if (!f.error.empty()) return true;
++    try {
++        if (f.layers >= 12 || !t->src[0] || !t->src[1] || !t->src[2] || !t->src[3] || t->src[4]) throw std::runtime_error("unsupported attention inputs");
++        auto q = t->src[0]; auto k = t->src[1]; auto v = t->src[2]; auto mask = t->src[3];
++        if (q->ne[0] != 256 || q->ne[1] != f.replay || q->ne[2] != 24 || q->ne[3] != 1 ||
++            k->ne[0] != 256 || k->ne[2] != 2 || k->ne[3] != 1 ||
++            v->ne[0] != 256 || v->ne[1] != k->ne[1] || v->ne[2] != 2 || v->ne[3] != 1 ||
++            mask->ne[0] != k->ne[1] || mask->ne[1] != f.replay || mask->ne[2] != 1 || mask->ne[3] != 1 ||
++            t->ne[0] != 256 || t->ne[1] != 24 || t->ne[2] != f.replay || t->ne[3] != 1) throw std::runtime_error("unsupported attention geometry");
++        const int layer = 3 + 4 * f.layers;
++        const auto suffix = "-" + std::to_string(layer);
++        float params[3]; std::memcpy(params, t->op_params, sizeof(params));
++        json item = {{"layer", layer}, {"scale", params[0]}, {"max_bias", params[1]}, {"logit_softcap", params[2]}};
++        item["Q"] = attention_tensor(q, f.dir, "Q" + suffix, 1, f.queries);
++        if (!f.q_only) {
++            item["K"] = attention_tensor(k, f.dir, "K" + suffix, -1, f.queries);
++            item["V"] = attention_tensor(v, f.dir, "V" + suffix, -1, f.queries);
++        }
++        item["mask"] = attention_tensor(mask, f.dir, "mask" + suffix, 1, f.queries);
++        if (!f.q_only) item["output"] = attention_tensor(t, f.dir, "output" + suffix, 2, f.queries);
++        item["n_kv"] = k->ne[1];
++        f.metadata.push_back(item);++f.layers;
++    } catch (const std::exception & e) { f.error = e.what(); }
++    return true;
++}
++
++static std::vector<float> read_f32(const std::filesystem::path & path, size_t count) {
++    if (std::filesystem::file_size(path) != count * sizeof(float)) throw std::runtime_error("SWAT patch size mismatch");
++    std::vector<float> v(count);
++    std::ifstream f(path, std::ios::binary);
++    f.read(reinterpret_cast<char *>(v.data()), count * sizeof(float));
++    if (!f || !std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); })) throw std::runtime_error("SWAT invalid patch");
++    return v;
++}
++
++struct features {
++    std::vector<int> markers;
++    std::vector<float> c = std::vector<float>(8 * 2560, 0.f);
++    std::set<int> found;
++    std::string error;
++    bool per_question = false;
++    std::vector<float> q;
++    // all-token mode (mapper training/inference): hidden states of every position for the listed layers -> H-<layer>.f32 / .f16
++    bool all_tokens = false;
++    bool last_token_only = false;  // Transport v2: capture only the final token row (10 KB) inline with zero disk I/O
++    bool dtype_f16 = false;        // Transport v2: write H-<layer>.f16 (50% size, 2x faster SSD I/O)
++    std::map<int, std::vector<float>> last_rows;
++    int n_tokens = 0;
++    std::set<int> layers;
++    std::filesystem::path dir;
++};
++
++static bool capture(ggml_tensor * t, bool ask, void * data) {
++    auto & f = *static_cast<features *>(data);
++    if (ask) return true;
++    if (f.all_tokens) {
++        for (int il : f.layers) {
++            if (std::string(t->name) != "l_out-" + std::to_string(il)) continue;
++            if (t->type != GGML_TYPE_F32 || t->ne[0] != 2560 || !ggml_is_contiguous(t) || t->ne[1] < f.n_tokens) {
++                f.error = "unexpected decider hidden geometry";
++                return true;
++            }
++            if (f.last_token_only) {
++                std::vector<float> row(2560);
++                ggml_backend_tensor_get(t, row.data(), size_t(f.n_tokens - 1) * t->nb[1], row.size() * sizeof(float));
++                f.last_rows[il] = std::move(row);
++            } else {
++                std::vector<float> rows(size_t(f.n_tokens) * 2560);
++                ggml_backend_tensor_get(t, rows.data(), 0, rows.size() * sizeof(float));
++                if (f.dtype_f16) write_f16(f.dir / ("H-" + std::to_string(il) + ".f16"), rows);
++                else write_f32(f.dir / ("H-" + std::to_string(il) + ".f32"), rows);
++            }
++            f.found.insert(il);
++        }
++        return true;
++    }
++    for (int i = 0; i < 8; ++i) {
++        if (std::string(t->name) != "l_out-" + std::to_string(4 * i + 3)) continue;
++        if (t->type != GGML_TYPE_F32 || t->ne[0] != 2560 || !ggml_is_contiguous(t) || t->ne[1] <= f.markers.back()) {
++            f.error = "unexpected decider hidden geometry";
++            return true;
++        }
++        std::vector<float> row(2560);
++        size_t qi = 0;
++        for (int p : f.markers) {
++            ggml_backend_tensor_get(t, row.data(), p * t->nb[1], row.size() * sizeof(float));
++            for (int d = 0; d < 2560; ++d) f.c[i * 2560 + d] += row[d] / f.markers.size();
++            if (f.per_question) std::copy(row.begin(), row.end(), f.q.begin() + (i * f.markers.size() + qi) * 2560);
++            ++qi;
++        }
++        f.found.insert(i);
++    }
++    return true;
++}
++
++static std::vector<float> tensor_f32(ggml_tensor * t) {
++    if (!t || !ggml_is_contiguous(t) || ggml_nelements(t) > 8 * 1024 * 1024) throw std::runtime_error("unsupported SWAT cache geometry");
++    std::vector<uint8_t> bytes(ggml_nbytes(t));
++    std::vector<float> values(ggml_nelements(t));
++    ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
++    if (t->type == GGML_TYPE_F32) std::memcpy(values.data(), bytes.data(), bytes.size());
++    else {
++        auto traits = ggml_get_type_traits(t->type);
++        if (!traits->to_float) throw std::runtime_error("unsupported SWAT cache type");
++        traits->to_float(bytes.data(), values.data(), values.size());
++    }
++    return values;
++}
++
++static json cache_rows(llama_context * ctx, const std::filesystem::path & dir, int n,
++                       const std::string & patch, bool last_only, bool dump, int window = tail, int replay = 1) {
++    llama_synchronize(ctx);
++    auto mem = ctx->get_memory();
++    json stats = json::array();
++    int tensors = 0;
++    for (int il = 3; il < 48; il += 4) {
++        for (int kind = 0; kind < 2; ++kind) {
++            auto t = kind == 0 ? mem->get_k_storage(il) : mem->get_v_storage(il);
++            if (t && t->ne[0] == width && t->ne[1] >= n && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t)) {
++                const auto tag = std::string(kind == 0 ? "K-" : "V-") + std::to_string(il);
++                const size_t row_bytes = ggml_row_size(t->type, width);
++                if (t->nb[1] != row_bytes) throw std::runtime_error("SWAT cache stride mismatch");
++                const int begin = dump ? 0 : (last_only ? window - 1 : 0);
++                const int end = dump ? window : (last_only ? window : window - replay);
++                const size_t count = (end - begin) * width;
++                const size_t offset = (n - window + begin) * row_bytes;
++                std::vector<uint8_t> bytes((end - begin) * row_bytes);
++                std::vector<float> actual(count);
++                const auto traits = ggml_get_type_traits(t->type);
++                auto unpack = [&]() {
++                    if (t->type == GGML_TYPE_F32) std::memcpy(actual.data(), bytes.data(), bytes.size());
++                    else {
++                        if (!traits->to_float) throw std::runtime_error("unsupported SWAT cache type");
++                        traits->to_float(bytes.data(), actual.data(), count);
++                    }
++                };
++                if (dump) {
++                    ggml_backend_tensor_get(t, bytes.data(), offset, bytes.size());
++                    unpack();
++                    write_f32(dir / (tag + ".f32"), actual);
++                } else {
++                    const auto rows = read_f32(dir / (patch + "_" + tag + ".f32"), window * width);
++                    const float * expected = rows.data() + begin * width;
++                    if (t->type == GGML_TYPE_F32) std::memcpy(bytes.data(), expected, bytes.size());
++                    else {
++                        if (!traits->from_float_ref) throw std::runtime_error("SWAT cache quantizer unavailable");
++                        traits->from_float_ref(expected, bytes.data(), count);
++                    }
++                    ggml_backend_tensor_set(t, bytes.data(), offset, bytes.size());
++                    ggml_backend_tensor_get(t, bytes.data(), offset, bytes.size());
++                    unpack();
++                    double err = 0, norm = 0;
++                    for (size_t j = 0; j < count; ++j) {
++                        const double delta = actual[j] - expected[j];
++                        err += delta * delta; norm += double(expected[j]) * expected[j];
++                    }
++                    stats.push_back({{"tensor", tag}, {"relative_write_error", std::sqrt(err / std::max(norm, 1e-30))}, {"type", ggml_type_name(t->type)}});
++                }
++                ++tensors;
++                continue;
++            }
++            auto values = tensor_f32(t);
++            bool col = t->ne[0] == width;
++            if (!(col ? t->ne[1] >= n : (t->ne[0] >= n && t->ne[1] == width)) || t->ne[2] != 1 || t->ne[3] != 1) throw std::runtime_error("SWAT cache shape mismatch");
++            std::string tag = std::string(kind == 0 ? "K-" : "V-") + std::to_string(il);
++            auto offset = [&](int r, int d) { return col ? (n - window + r) * width + d : d * t->ne[0] + n - window + r; };
++            if (dump) {
++                std::vector<float> rows(window * width);
++                for (int r = 0; r < window; ++r) for (int d = 0; d < width; ++d) rows[r * width + d] = values[offset(r, d)];
++                write_f32(dir / (tag + ".f32"), rows);
++            } else {
++                auto rows = read_f32(dir / (patch + "_" + tag + ".f32"), window * width);
++                int begin = last_only ? window - 1 : 0;
++                int end = last_only ? window : window - replay;
++                for (int r = begin; r < end; ++r) for (int d = 0; d < width; ++d) values[offset(r, d)] = rows[r * width + d];
++                std::vector<uint8_t> bytes(ggml_nbytes(t));
++                if (t->type == GGML_TYPE_F32) std::memcpy(bytes.data(), values.data(), bytes.size());
++                else {
++                    auto traits = ggml_get_type_traits(t->type);
++                    if (!traits->from_float_ref) throw std::runtime_error("SWAT cache quantizer unavailable");
++                    traits->from_float_ref(values.data(), bytes.data(), values.size());
++                }
++                ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
++                auto actual = tensor_f32(t);
++                double err = 0, norm = 0;
++                for (int r = begin; r < end; ++r) for (int d = 0; d < width; ++d) {
++                    double expected = rows[r * width + d];
++                    double delta = actual[offset(r, d)] - expected;
++                    err += delta * delta; norm += expected * expected;
++                }
++                stats.push_back({{"tensor", tag}, {"relative_write_error", std::sqrt(err / std::max(norm, 1e-30))}, {"type", ggml_type_name(t->type)}});
++            }
++            ++tensors;
++        }
++    }
++    if (tensors != 24) throw std::runtime_error("SWAT expected 24 cache tensors");
++    // Sparse-attention indexer keys (llama_memory_hybrid_idx): per-token key rows (+ pooled keys) that select which
++    // cache rows a sparse layer attends to. Dumped with the K/V rows; written only when "<patch>_I-<layer>.f32" exists,
++    // so writers that produce K/V only are unaffected.
++    if (auto hi = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
++        if (auto idx = hi->get_mem_idx()) {
++            for (auto il : idx->get_layer_ids()) {
++                auto t = idx->get_k_storage(il);
++                if (!t || t->ne[1] < n || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t)) continue;
++                const int64_t ne0 = t->ne[0];
++                const size_t row_bytes = ggml_row_size(t->type, ne0);
++                if (t->nb[1] != row_bytes) throw std::runtime_error("SWAT indexer stride mismatch");
++                const auto tag = "I-" + std::to_string(il);
++                const auto path = dir / (patch + "_" + tag + ".f32");
++                if (!dump && !std::filesystem::exists(path)) continue;
++                const int begin = dump ? 0 : (last_only ? window - 1 : 0);
++                const int end = dump ? window : (last_only ? window : window - replay);
++                const size_t count = size_t(end - begin) * ne0;
++                const size_t offset = size_t(n - window + begin) * row_bytes;
++                std::vector<uint8_t> bytes(size_t(end - begin) * row_bytes);
++                std::vector<float> actual(count);
++                const auto traits = ggml_get_type_traits(t->type);
++                auto unpack = [&]() {
++                    if (t->type == GGML_TYPE_F32) std::memcpy(actual.data(), bytes.data(), bytes.size());
++                    else {
++                        if (!traits->to_float) throw std::runtime_error("unsupported SWAT indexer type");
++                        traits->to_float(bytes.data(), actual.data(), count);
++                    }
++                };
++                if (dump) {
++                    ggml_backend_tensor_get(t, bytes.data(), offset, bytes.size());
++                    unpack();
++                    write_f32(dir / (tag + ".f32"), actual);
++                } else {
++                    const auto rows = read_f32(path, size_t(window) * ne0);
++                    const float * expected = rows.data() + size_t(begin) * ne0;
++                    if (t->type == GGML_TYPE_F32) std::memcpy(bytes.data(), expected, bytes.size());
++                    else {
++                        if (!traits->from_float_ref) throw std::runtime_error("SWAT indexer quantizer unavailable");
++                        traits->from_float_ref(expected, bytes.data(), count);
++                    }
++                    ggml_backend_tensor_set(t, bytes.data(), offset, bytes.size());
++                    ggml_backend_tensor_get(t, bytes.data(), offset, bytes.size());
++                    unpack();
++                    double err = 0, norm = 0;
++                    for (size_t j = 0; j < count; ++j) {
++                        const double delta = actual[j] - expected[j];
++                        err += delta * delta; norm += double(expected[j]) * expected[j];
++                    }
++                    stats.push_back({{"tensor", tag}, {"relative_write_error", std::sqrt(err / std::max(norm, 1e-30))}, {"type", ggml_type_name(t->type)}});
++                }
++            }
++        }
++    }
++    if (!dump) {
++        if (auto hi = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
++            hi->get_mem_attn()->set_kpool_dirty();
++            hi->get_mem_idx()->set_kpool_dirty();
++            hi->mark_idx_stale(0, 0);
++        } else if (auto hy = dynamic_cast<llama_memory_hybrid *>(mem)) hy->get_mem_attn()->set_kpool_dirty();
++    }
++    llama_synchronize(ctx);
++    return stats;
++}
++
++// Insertion without prefill: put `count` positions [begin, begin+count) into the cache WITHOUT running the model on
++// them. Attention K/V rows and sparse-attention indexer rows are taken either from a single packed binary buffer
++// (Transport v2: inline base64 or single packed .f16/.f32 file) or legacy "<patch>_K-*/V-*/I-*.f32" files whose row 0
++// is position `row0`; the recurrent layers keep the state they had before `begin` and only advance their position.
++static json insert_rows(llama_context * ctx, const std::filesystem::path & dir, const std::string & patch,
++                        int begin, int count, int row0, int file_rows, const std::vector<llama_token> & tokens,
++                        const std::vector<uint8_t> * packed_buf = nullptr, bool packed_f16 = false) {
++    llama_synchronize(ctx);
++    auto mem = ctx->get_memory();
++    auto hy = dynamic_cast<llama_memory_hybrid *>(mem);
++    if (!hy) throw std::runtime_error("SWAT insert requires a hybrid memory");
++    auto hi = dynamic_cast<llama_memory_hybrid_idx *>(mem);
++    if (begin < row0 || begin + count > row0 + file_rows || count < 1) throw std::runtime_error("SWAT insert range outside the row files");
++    // a ubatch that only describes positions/sequence for slot allocation (no compute)
++    std::vector<llama_token> tok(tokens.begin() + begin, tokens.begin() + begin + count);
++    std::vector<llama_pos> pos(count);
++    std::vector<int32_t> n_seq_id(count, 1);
++    llama_seq_id seq0 = 0;
++    std::vector<llama_seq_id *> seq_id(count, &seq0);
++    std::vector<int32_t> seq_idx(LLAMA_MAX_SEQ, -1); seq_idx[0] = 0;
++    std::vector<int8_t> output(count, 0);
++    for (int i = 0; i < count; ++i) pos[i] = begin + i;
++    llama_ubatch ub{};
++    ub.b_equal_seqs = 1; ub.n_tokens = count; ub.n_seq_tokens = count; ub.n_seqs = 1; ub.n_seqs_unq = 1; ub.n_pos = 1;
++    ub.token = tok.data(); ub.pos = pos.data(); ub.n_seq_id = n_seq_id.data(); ub.seq_id = seq_id.data();
++    ub.seq_id_unq = &seq0; ub.seq_idx = seq_idx.data(); ub.output = output.data();
++    json stats = json::array();
++    size_t packed_off = 0;
++    const size_t elem_bytes = packed_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
++    std::vector<float> tmp_f32;
++    auto place = [&](llama_kv_cache * kv, const std::string & prefix, bool attn) {
++        auto sinfo = kv->find_slot(ub, true);
++        if (sinfo.s0 > sinfo.s1 || sinfo.idxs.empty() || sinfo.idxs[0].size() != size_t(count)) throw std::runtime_error("SWAT insert found no slot");
++        for (int i = 1; i < count; ++i) if (sinfo.idxs[0][i] != sinfo.idxs[0][0] + i) throw std::runtime_error("SWAT insert slot not contiguous");
++        kv->apply_ubatch(sinfo, ub);
++        const uint32_t cell0 = sinfo.idxs[0][0];
++        std::vector<std::pair<std::string, ggml_tensor *>> targets;
++        for (auto il : kv->get_layer_ids()) {
++            if (attn) {
++                targets.push_back({"K-" + std::to_string(il), kv->get_k_storage(il)});
++                targets.push_back({"V-" + std::to_string(il), kv->get_v_storage(il)});
++            } else targets.push_back({"I-" + std::to_string(il), kv->get_k_storage(il)});
++        }
++        for (auto & [tag, t] : targets) {
++            if (!t || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t)) throw std::runtime_error("SWAT insert: unsupported cache tensor " + tag);
++            const int64_t ne0 = t->ne[0];
++            const size_t row_bytes = ggml_row_size(t->type, ne0);
++            if (t->nb[1] != row_bytes) throw std::runtime_error("SWAT insert stride mismatch " + tag);
++            const size_t slice_elems = size_t(count) * size_t(ne0);
++            const float * src = nullptr;
++            std::vector<float> legacy_rows;
++            if (packed_buf) {
++                const size_t tensor_bytes = size_t(file_rows) * size_t(ne0) * elem_bytes;
++                if (packed_off + tensor_bytes > packed_buf->size()) throw std::runtime_error("SWAT packed insert buffer truncated at " + tag);
++                const uint8_t * slice_ptr = packed_buf->data() + packed_off + size_t(begin - row0) * size_t(ne0) * elem_bytes;
++                packed_off += tensor_bytes;
++                if (packed_f16) {
++                    tmp_f32.resize(slice_elems);
++                    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(slice_ptr), tmp_f32.data(), int64_t(slice_elems));
++                    src = tmp_f32.data();
++                } else {
++                    src = reinterpret_cast<const float *>(slice_ptr);
++                }
++            } else {
++                legacy_rows = read_f32(dir / (patch + "_" + tag + ".f32"), size_t(file_rows) * ne0);
++                src = legacy_rows.data() + size_t(begin - row0) * ne0;
++            }
++            std::vector<uint8_t> bytes(size_t(count) * row_bytes);
++            if (t->type == GGML_TYPE_F32) std::memcpy(bytes.data(), src, bytes.size());
++            else {
++                auto traits = ggml_get_type_traits(t->type);
++                if (!traits->from_float_ref) throw std::runtime_error("SWAT insert quantizer unavailable");
++                traits->from_float_ref(src, bytes.data(), slice_elems);
++            }
++            ggml_backend_tensor_set(t, bytes.data(), size_t(cell0) * row_bytes, bytes.size());
++        }
++        stats.push_back({{"cache", prefix}, {"cells", count}, {"first_cell", cell0}, {"tensors", targets.size()}, {"packed", packed_buf != nullptr}});
++    };
++    place(hy->get_mem_attn(), "attn", true);
++    if (hi && hi->get_mem_idx()) place(hi->get_mem_idx(), "indexer", false);
++    if (packed_buf && packed_off != packed_buf->size()) throw std::runtime_error("SWAT packed insert buffer size mismatch");
++    // recurrent layers: same state, position advanced past the inserted range
++    hy->get_mem_recr()->seq_add(0, 0, -1, count);
++    if (hi) {
++        hi->get_mem_attn()->set_kpool_dirty();
++        if (hi->get_mem_idx()) {
++            hi->get_mem_idx()->set_kpool_dirty();
++            hi->mark_idx_stale(0, begin);
++        }
++    } else hy->get_mem_attn()->set_kpool_dirty();
++    llama_synchronize(ctx);
++    return stats;
++}
++
++static json recurrent_rows(llama_context * ctx, const std::filesystem::path & dir, const std::string & patch, bool dump,
++                           bool conv_only = false, const std::vector<uint8_t> * packed_buf = nullptr,
++                           bool packed_f16 = false, bool verify = true) {
++    llama_synchronize(ctx);
++    auto mem = ctx->get_memory();
++    uint32_t begin = 0, count = 0;
++    std::vector<llama_pos> positions;
++    if (!mem->get_recr_seq_cell_range(0, begin, count, positions) || count != 1) throw std::runtime_error("SWAT recurrent state requires one sequence cell");
++    auto layers = mem->get_recr_layer_ids();
++    if (layers.size() != 36) throw std::runtime_error("SWAT expected 36 recurrent layers");
++    json stats = json::array();
++    size_t packed_off = 0;
++    const size_t elem_bytes = packed_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
++    for (auto il : layers) {
++        for (int kind = 0; kind < 2; ++kind) {
++            if (conv_only && kind == 1) continue;  // keep the current S (delta-rule memory), write only the conv state R
++            auto t = kind == 0 ? mem->get_r_storage(il) : mem->get_s_storage(il);
++            if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] < 1 || t->ne[0] > 2 * 1024 * 1024 || t->ne[1] <= begin || t->ne[2] != 1 || t->ne[3] != 1) throw std::runtime_error("unsupported SWAT recurrent geometry");
++            const size_t elements = (size_t) t->ne[0];
++            const size_t bytes = elements * sizeof(float);
++            if (t->nb[1] != bytes) throw std::runtime_error("SWAT recurrent stride mismatch");
++            const size_t offset = begin * bytes;
++            const auto tag = std::string(kind == 0 ? "R-" : "S-") + std::to_string(il);
++            if (dump) {
++                std::vector<float> values(elements);
++                ggml_backend_tensor_get(t, values.data(), offset, bytes);
++                write_f32(dir / ("RS_" + tag + ".f32"), values);
++                stats.push_back({{"tensor", tag}, {"elements", elements}, {"cell", begin}});
++            } else {
++                std::vector<float> expected;
++                const float * src = nullptr;
++                if (packed_buf) {
++                    const size_t need = elements * elem_bytes;
++                    if (packed_off + need > packed_buf->size()) throw std::runtime_error("SWAT packed recurrent buffer truncated at " + tag);
++                    const uint8_t * ptr = packed_buf->data() + packed_off;
++                    packed_off += need;
++                    if (packed_f16) {
++                        expected.resize(elements);
++                        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(ptr), expected.data(), int64_t(elements));
++                        src = expected.data();
++                    } else {
++                        src = reinterpret_cast<const float *>(ptr);
++                    }
++                } else {
++                    expected = read_f32(dir / (patch + "_RS_" + tag + ".f32"), elements);
++                    src = expected.data();
++                }
++                ggml_backend_tensor_set(t, src, offset, bytes);
++                if (verify) {
++                    std::vector<float> values(elements);
++                    ggml_backend_tensor_get(t, values.data(), offset, bytes);
++                    double error = 0, norm = 0;
++                    for (size_t j = 0; j < elements; ++j) {
++                        const double delta = values[j] - src[j];
++                        error += delta * delta;
++                        norm += (double) src[j] * src[j];
++                    }
++                    stats.push_back({{"tensor", tag}, {"elements", elements}, {"relative_write_error", std::sqrt(error / std::max(norm, 1e-30))}});
++                } else {
++                    stats.push_back({{"tensor", tag}, {"elements", elements}});
++                }
++            }
++        }
++    }
++    if (packed_buf && packed_off != packed_buf->size()) throw std::runtime_error("SWAT packed recurrent buffer size mismatch");
++    llama_synchronize(ctx);
++    return stats;
++}
++
++// Persistent SWAT context cache (Transport v2): reuses llama_context across requests with identical
++// (model, n_ctx, n_batch, n_outputs_max, has_hook), calling llama_memory_clear(mem, true) instead of
++// reallocating GPU/RDMA buffers on every call (~200-400 ms saved per step).
++struct swat_eval_hook {
++    ggml_backend_sched_eval_callback fn = nullptr;
++    void * ud = nullptr;
++};
++static bool swat_eval_trampoline(ggml_tensor * t, bool ask, void * ud) {
++    auto * h = static_cast<swat_eval_hook *>(ud);
++    return (h && h->fn) ? h->fn(t, ask, h->ud) : (ask ? false : true);
++}
++struct swat_ctx_pool {
++    std::mutex m;
++    const llama_model * model = nullptr;
++    uint32_t n_ctx = 0, n_batch = 0, n_outputs_max = 0;
++    bool has_hook = false;
++    std::unique_ptr<swat_eval_hook> hook;
++    llama_context * ctx = nullptr;
++    uint64_t hits = 0, misses = 0;
++    ~swat_ctx_pool() { if (ctx) { llama_free(ctx); ctx = nullptr; } }
++};
++static swat_ctx_pool & ctx_pool() { static swat_ctx_pool p; return p; }
++
++// Exact prefix-state reuse (opt-in: request "prefix_cache": true).
++// The uncached path decodes [0, n-replay) in n_batch chunks starting at 0. We snapshot the full sequence
++// state (attention KV + recurrent + indexer pools, via llama_state_seq_*) at the last n_batch-aligned
++// boundary P <= n-replay and, on a hit (same model, same n_ctx, identical tokens[0,P)), restore it and
++// decode only [P, n-replay) as the same single chunk the uncached path would use. Chunking is therefore
++// identical; the restored state is a raw byte copy. One entry; requests are serialized by the task queue.
++struct prefix_cache_entry {
++    std::mutex m;
++    const llama_model * model = nullptr;
++    uint32_t n_ctx = 0, n_batch = 0;
++    std::vector<llama_token> tokens;
++    std::vector<uint8_t> state;
++    uint64_t hits = 0, misses = 0;
++};
++static prefix_cache_entry & prefix_cache() { static prefix_cache_entry c; return c; }
++static prefix_cache_entry & exact_prefix_cache() { static prefix_cache_entry c; return c; }
++static prefix_cache_entry & rolling_insert_cache() { static prefix_cache_entry c; return c; }
++
++static json run(llama_model * model, const common_params & params, const json & request) {
++    const auto root = root_dir();
++    if (root.empty()) throw std::runtime_error("SWAT experiment is disabled");
++    const auto id = request.at("id").get<std::string>();
++    if (id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos) throw std::runtime_error("invalid SWAT id");
++    const auto op = request.at("op").get<std::string>();
++    if (op != "features" && op != "dump" && op != "generate") throw std::runtime_error("invalid SWAT operation");
++    const auto patch = request.value("patch", std::string("none"));
++    if (patch != "none" && patch != "identity" && patch != "raw" && patch != "normalized" && patch != "oracle") throw std::runtime_error("invalid SWAT patch");
++    const int ngen = request.value("n_predict", 128);
++    if (ngen < 1 || ngen > 2048) throw std::runtime_error("invalid SWAT generation length (1..2048)");
++    const int window = request.value("tail", tail);
++    if (window < 2 || window > 8192) throw std::runtime_error("SWAT tail must be 2..8192");
++    const int replay = request.value("replay", 1);
++    if (replay < 1 || replay >= window) throw std::runtime_error("SWAT replay must be 1..tail-1");
++    const bool dump_prefix_kv = request.value("dump_prefix_kv", false);
++    const bool prefill_only = request.value("prefill_only", false);
++    const bool dump_attention = request.value("dump_attention", false);
++    // 2026-11-30: attention capture also with "insert" (Main's queries on inserted rows: the last <=128 suffix tokens are the capture batch)
++    if (dump_attention && (op != "generate" || prefill_only || patch != "none" || (!request.contains("insert") && (replay != 128 || window != 256)))) throw std::runtime_error("attention capture requires unpatched generate with replay128 and tail256");
++    if ((dump_prefix_kv || prefill_only) && op != "generate") throw std::runtime_error("SWAT prefix capture requires generate");
++    if (prefill_only && !dump_prefix_kv) throw std::runtime_error("SWAT prefill_only requires prefix capture");
++    if (prefill_only && patch != "none") throw std::runtime_error("SWAT prefill_only cannot apply a patch");
++    if (dump_prefix_kv && request.value("dump_prompt_kv", false)) throw std::runtime_error("SWAT cache capture modes are exclusive");
++    const bool dump_recurrent = request.value("dump_recurrent", false);
++    const bool patch_recurrent = request.value("patch_recurrent", false);
++    if (patch_recurrent && patch == "none") throw std::runtime_error("SWAT recurrent patch requires a patch prefix");
++    if ((patch_recurrent || dump_recurrent) && replay != 1) throw std::runtime_error("SWAT recurrent snapshots use the before-last-token boundary");
++    const auto prompt = request.at("prompt").get<std::string>();
++    if (prompt.size() > 2 * 1024 * 1024) throw std::runtime_error("SWAT prompt exceeds 2 MiB");
++    const auto vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++    const bool score = request.contains("score_tokens");
++    std::vector<llama_token> score_tokens;
++    std::set<int> score_rows;
++    if (score) {
++        if (op != "generate" || prefill_only || dump_attention || n_vocab < 1 || n_vocab > 1000000) throw std::runtime_error("invalid SWAT scoring mode");
++        const auto & target = request.at("score_tokens");
++        if (!target.is_array() || target.empty() || target.size() > 256) throw std::runtime_error("SWAT scoring requires 1..256 target tokens");
++        for (const auto & value : target) {
++            if (!value.is_number_integer()) throw std::runtime_error("SWAT score token must be an integer");
++            const int64_t token = value.get<int64_t>();
++            if (token < 0 || token >= n_vocab) throw std::runtime_error("SWAT score token out of vocabulary");
++            score_tokens.push_back(llama_token(token));
++        }
++        if (request.contains("score_capture_rows")) {
++            const auto & rows = request.at("score_capture_rows");
++            if (!rows.is_array() || rows.size() > 8) throw std::runtime_error("SWAT scoring captures at most 8 logit rows");
++            for (const auto & value : rows) {
++                if (!value.is_number_integer()) throw std::runtime_error("SWAT score row must be an integer");
++                const int64_t row = value.get<int64_t>();
++                if (row < 0 || row >= int64_t(score_tokens.size()) || !score_rows.insert(int(row)).second) throw std::runtime_error("invalid SWAT score row");
++            }
++        }
++    } else if (request.contains("score_capture_rows")) throw std::runtime_error("score_capture_rows requires score_tokens");
++    auto tokens = common_tokenize(vocab, prompt, false, true);
++    const int n = tokens.size();
++    const bool attention_q_only = request.value("attention_q_only", false);
++    if (dump_attention && n > 16000) throw std::runtime_error("attention capture prompt exceeds 16000 tokens");
++    const int max_prompt = op == "features" ? 16384 : 65536;
++    if (n <= window || n > max_prompt) throw std::runtime_error("SWAT prompt token count out of bounds");
++    const auto dir = std::filesystem::path(root) / id;
++    if (std::filesystem::is_symlink(dir)) throw std::runtime_error("SWAT symlinks are not allowed");
++    const bool inline_features = (op == "features" && request.contains("hidden_layers") && request.value("last_token_only", false));
++    const bool inline_insert_only = (
++        op == "generate" && request.contains("insert") && request.at("insert").contains("inline_b64")
++        && (!request.at("insert").contains("recurrent") || request.at("insert").contains("recurrent_inline_b64"))
++        && !dump_attention && !request.value("dump_prompt_kv", false)
++    );
++    if (!inline_features && !inline_insert_only) std::filesystem::create_directories(dir);
++    features f;
++    attention_capture attention;
++    if (dump_attention) {
++        attention.dir = dir / "attention";
++        attention.q_only = attention_q_only;
++        attention.queries = request.value("attention_queries", 16);
++        attention.indexer = request.value("attention_indexer", false);
++        if (request.contains("attention_doc_positions")) {
++            for (const auto & v : request.at("attention_doc_positions")) attention.doc_pos.push_back(v.get<int>());
++            if (attention.doc_pos.size() > 512) throw std::runtime_error("attention_doc_positions: at most 512");
++        }
++        if (attention.queries < 1 || attention.queries > 128) throw std::runtime_error("attention_queries must be 1..128");
++        if (std::filesystem::is_symlink(attention.dir)) throw std::runtime_error("attention symlinks are not allowed");
++        std::filesystem::create_directories(attention.dir);
++    }
++    auto cp = common_context_params_to_llama(params);
++    cp.n_ctx = std::max(512, n + std::max(ngen, int(score_tokens.size())) + 32);
++    // 2026-11-20 optional context size floor: requests that share a cached prefix (prefix_at) must use the same n_ctx
++    if (request.contains("n_ctx")) {
++        const int want = request.at("n_ctx").get<int>();
++        if (want < 512) throw std::runtime_error("SWAT n_ctx too small");
++        if (want > 65536 + 1024) throw std::runtime_error("SWAT n_ctx too large");
++        cp.n_ctx = std::max<uint32_t>(cp.n_ctx, uint32_t(want));
++    } else if (op == "features" && request.value("reuse_ctx", true)) {
++        // Transport v2: bucket features n_ctx to clean tiers (2K/4K/8K/16K) so consecutive Decider calls reuse ctx!
++        if (cp.n_ctx <= 2048) cp.n_ctx = 2048;
++        else if (cp.n_ctx <= 4096) cp.n_ctx = 4096;
++        else if (cp.n_ctx <= 8192) cp.n_ctx = 8192;
++        else cp.n_ctx = std::min<uint32_t>(16384 + 256, std::max<uint32_t>(cp.n_ctx, 16384));
++    }
++    cp.n_batch = cp.n_ubatch = op == "features" ? cp.n_ctx : std::min<uint32_t>(2048, cp.n_ctx);
++    cp.n_seq_max = 1;
++    if (score && request.value("score_batched", false)) {
++        // one decode emits logits for every teacher-forced position
++        cp.n_outputs_max = std::max<uint32_t>(cp.n_outputs_max, uint32_t(score_tokens.size()));
++        cp.n_outputs_max_per_seq = std::max<uint32_t>(cp.n_outputs_max_per_seq, uint32_t(score_tokens.size()));
++    }
++    ggml_backend_sched_eval_callback want_cb = nullptr;
++    void * want_ud = nullptr;
++    if (dump_attention) {
++        want_cb = capture_attention;
++        want_ud = &attention;
++    }
++    if (op == "features") {
++        for (int p = 0; p < n; ++p) if (tokens[p] == 248062) f.markers.push_back(p);
++        f.per_question = request.value("per_question", false);
++        f.all_tokens = request.contains("hidden_layers");
++        if (f.all_tokens) {
++            for (const auto & v : request.at("hidden_layers")) f.layers.insert(v.get<int>());
++            if (f.layers.empty() || f.layers.size() > 8) throw std::runtime_error("hidden_layers must list 1..8 layers");
++            f.n_tokens = n; f.dir = dir;
++            f.last_token_only = request.value("last_token_only", false);
++            f.dtype_f16 = request.value("dtype", std::string("f32")) == "f16";
++        } else
++        if (f.markers.empty() || f.markers.size() > 64 || (!f.per_question && f.markers.size() != 9)) throw std::runtime_error("invalid SWAT decider marker count");
++        if (f.per_question) f.q.resize(8 * f.markers.size() * 2560, 0.f);
++        want_cb = capture;
++        want_ud = &f;
++    }
++    const bool reuse_ctx = request.value("reuse_ctx", true);
++    const bool want_hook = (want_cb != nullptr);
++    const auto t_ctx0 = std::chrono::steady_clock::now();
++    bool ctx_hit = false;
++    struct ctx_lease {
++        llama_context * ptr = nullptr;
++        bool owned = false;
++        swat_eval_hook * hook = nullptr;
++        llama_context * get() const { return ptr; }
++        explicit operator bool() const { return ptr != nullptr; }
++        ~ctx_lease() {
++            if (hook) { hook->fn = nullptr; hook->ud = nullptr; }
++            if (owned && ptr) llama_free(ptr);
++        }
++    };
++    auto & pool = ctx_pool();
++    std::unique_lock<std::mutex> pool_lock(pool.m, std::defer_lock);
++    ctx_lease ctx;
++    if (reuse_ctx) {
++        pool_lock.lock();
++        if (pool.ctx && pool.model == model && pool.n_ctx == cp.n_ctx && pool.n_batch == cp.n_batch &&
++            pool.n_outputs_max == cp.n_outputs_max && pool.has_hook == want_hook) {
++            ctx_hit = true;
++            ++pool.hits;
++            llama_memory_clear(pool.ctx->get_memory(), true);
++        } else {
++            if (pool.ctx) { llama_free(pool.ctx); pool.ctx = nullptr; }
++            pool.hook = want_hook ? std::make_unique<swat_eval_hook>() : nullptr;
++            if (want_hook) {
++                cp.cb_eval = swat_eval_trampoline;
++                cp.cb_eval_user_data = pool.hook.get();
++            }
++            pool.ctx = llama_init_from_model(model, cp);
++            if (!pool.ctx) throw std::runtime_error("SWAT context init failed");
++            pool.model = model; pool.n_ctx = cp.n_ctx; pool.n_batch = cp.n_batch;
++            pool.n_outputs_max = cp.n_outputs_max; pool.has_hook = want_hook;
++            ++pool.misses;
++        }
++        if (want_hook && pool.hook) {
++            pool.hook->fn = want_cb;
++            pool.hook->ud = want_ud;
++        }
++        ctx.ptr = pool.ctx;
++        ctx.owned = false;
++        ctx.hook = pool.hook.get();
++    } else {
++        cp.cb_eval = want_cb;
++        cp.cb_eval_user_data = want_ud;
++        ctx.ptr = llama_init_from_model(model, cp);
++        ctx.owned = true;
++        if (!ctx) throw std::runtime_error("SWAT context init failed");
++    }
++    const double s_ctx_init = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ctx0).count();
++    auto decode = [&](int start, int count, bool logits) {
++        for (int off = 0; off < count; off += cp.n_batch) {
++            const int chunk = std::min<int>(cp.n_batch, count - off);
++            auto b = llama_batch_init(chunk, 0, 1);
++            for (int i = 0; i < chunk; ++i) {
++                b.token[i] = tokens[start + off + i]; b.pos[i] = start + off + i;
++                b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = logits && off + i == count - 1;
++            }
++            b.n_tokens = chunk;
++            if (attention.doc_active) { attention.chunk_start = start + off; attention.chunk_len = chunk; attention.doc_layers = 0; }
++            int rc = llama_decode(ctx.get(), b);
++            llama_batch_free(b);
++            if (rc) throw std::runtime_error("SWAT decode failed");
++        }
++    };
++    json result = {
++        {"id", id}, {"n_tokens", n}, {"tokens", tokens}, {"patch", patch}, {"tail", window},
++        {"ctx_cache", {{"hit", ctx_hit}, {"init_seconds", s_ctx_init}, {"n_ctx", cp.n_ctx}, {"hits", pool.hits}, {"misses", pool.misses}}}
++    };
++    if (op != "generate") {
++        if (op == "dump" && request.contains("recurrent_at")) {
++            // recurrent state snapshot after decoding exactly [0, k) (e.g. right after a document), then the rest
++            const int k = request.at("recurrent_at").get<int>();
++            if (k < 1 || k >= n) throw std::runtime_error("SWAT recurrent_at out of the prompt");
++            decode(0, k, false);
++            result["recurrent_prefix"] = recurrent_rows(ctx.get(), dir, patch, true);
++            result["recurrent_at"] = k;
++            decode(k, n - k, true);
++        } else if (op == "dump" && dump_recurrent) {
++            decode(0, n - 1, false);
++            result["recurrent_prefix"] = recurrent_rows(ctx.get(), dir, patch, true);
++            decode(n - 1, 1, true);
++        } else decode(0, n, true);
++        if (op == "features" && f.all_tokens) {
++            if (!f.error.empty() || f.found.size() != f.layers.size()) throw std::runtime_error("SWAT hidden capture failed: " + f.error);
++            result["hidden_layers"] = f.layers;
++            result["hidden_rows"] = n;
++            result["dtype"] = f.dtype_f16 ? "f16" : "f32";
++            if (f.last_token_only) {
++                json lh = json::object();
++                for (const auto & [il, row] : f.last_rows) {
++                    if (f.dtype_f16) {
++                        std::vector<ggml_fp16_t> h(row.size());
++                        ggml_fp32_to_fp16_row(row.data(), h.data(), int64_t(row.size()));
++                        lh[std::to_string(il)] = b64_encode(reinterpret_cast<const uint8_t *>(h.data()), h.size() * sizeof(ggml_fp16_t));
++                    } else {
++                        lh[std::to_string(il)] = b64_encode(reinterpret_cast<const uint8_t *>(row.data()), row.size() * sizeof(float));
++                    }
++                }
++                result["last_hidden"] = std::move(lh);
++                result["last_token_only"] = true;
++            }
++        } else if (op == "features") {
++            if (!f.error.empty() || f.found.size() != 8) throw std::runtime_error("SWAT hidden capture failed: " + f.error);
++            write_f32(dir / "C.f32", f.c);
++            result["hidden_layers"] = f.found.size();
++            if (f.per_question) {
++                write_f32(dir / "CQ.f32", f.q);
++                result["questions"] = f.markers.size();
++                result["markers"] = f.markers;
++            }
++        } else cache_rows(ctx.get(), dir, n, patch, false, true, window);
++        return result;
++    }
++    const auto t_prefill0 = std::chrono::steady_clock::now();
++    auto seconds_since = [](std::chrono::steady_clock::time_point t) {
++        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
++    };
++    const bool do_insert = request.contains("insert");
++    if (do_insert) {
++        // insertion without prefill (see insert_rows): decode [0,begin), insert [begin,begin+count), decode the rest
++        if (patch != "none" || dump_prefix_kv || prefill_only || patch_recurrent || score || (dump_attention && !attention.doc_pos.empty()))
++            throw std::runtime_error("SWAT insert cannot be combined with patches, captures or scoring");
++        const auto & ins = request.at("insert");
++        const int ib = ins.at("begin").get<int>(), ic = ins.at("count").get<int>();
++        const int r0 = ins.at("row0").get<int>(), fr = ins.at("file_rows").get<int>();
++        const auto ipatch = ins.value("patch", std::string("raw"));
++        if (ipatch != "raw" && ipatch != "oracle") throw std::runtime_error("SWAT insert patch must be raw or oracle");
++        if (ib < 1 || ic < 1 || ib + ic >= n) throw std::runtime_error("SWAT insert range out of the prompt");
++        auto t = std::chrono::steady_clock::now();
++        // 2026-12-06: 2-slot prefix_cache inside insert (rolling multi-turn + pinned system/tools)
++        // restores the longest matching prefix in ~15ms instead of re-prefilling from token 0 on every SwaT turn.
++        const int ins_prefix_at = request.value("prefix_at", 0);
++        const bool ins_use_pc = request.value("prefix_cache", false) || ins_prefix_at > 0;
++        if (ins_use_pc && ib >= int(cp.n_batch)) {
++            auto & pinned = prefix_cache();
++            auto & rolling = rolling_insert_cache();
++            std::scoped_lock lock(pinned.m, rolling.m);
++            auto matches = [&](const prefix_cache_entry & c) {
++                const int cn = int(c.tokens.size());
++                return c.model == model && c.n_ctx == cp.n_ctx && c.n_batch == cp.n_batch &&
++                    cn > 0 && cn <= ib && std::equal(c.tokens.begin(), c.tokens.end(), tokens.begin());
++            };
++            const bool hit_rolling = matches(rolling);
++            const bool hit_pinned = matches(pinned);
++            int cached_n = 0;
++            const char * slot_used = "miss";
++            if (hit_rolling && (!hit_pinned || rolling.tokens.size() >= pinned.tokens.size())) {
++                if (llama_state_seq_set_data(ctx.get(), rolling.state.data(), rolling.state.size(), 0) != rolling.state.size())
++                    throw std::runtime_error("SWAT insert rolling cache restore failed");
++                ++rolling.hits;
++                cached_n = int(rolling.tokens.size());
++                slot_used = "rolling";
++                if (ib > cached_n) decode(cached_n, ib - cached_n, false);
++            } else if (hit_pinned) {
++                if (llama_state_seq_set_data(ctx.get(), pinned.state.data(), pinned.state.size(), 0) != pinned.state.size())
++                    throw std::runtime_error("SWAT insert pinned cache restore failed");
++                ++pinned.hits;
++                cached_n = int(pinned.tokens.size());
++                slot_used = "pinned";
++                if (ib > cached_n) decode(cached_n, ib - cached_n, false);
++            } else {
++                const int pin = (ins_prefix_at > 0 && ins_prefix_at <= ib) ? ins_prefix_at : (ib / int(cp.n_batch)) * int(cp.n_batch);
++                decode(0, pin, false);
++                llama_synchronize(ctx.get());
++                const size_t size = llama_state_seq_get_size(ctx.get(), 0);
++                std::vector<uint8_t> state(size);
++                if (llama_state_seq_get_data(ctx.get(), state.data(), size, 0) != size)
++                    throw std::runtime_error("SWAT insert prefix cache snapshot failed");
++                pinned.model = model; pinned.n_ctx = cp.n_ctx; pinned.n_batch = cp.n_batch;
++                pinned.tokens.assign(tokens.begin(), tokens.begin() + pin);
++                pinned.state = std::move(state);
++                ++pinned.misses;
++                cached_n = pin;
++                if (ib > pin) decode(pin, ib - pin, false);
++            }
++            // Update rolling session cache at `ib` (before virtual/mapped insertion) so subsequent turns
++            // of the same conversation restore all prior turns in ~15ms with zero virtual-slot leakage.
++            if (ib > cached_n || std::strcmp(slot_used, "rolling") != 0) {
++                llama_synchronize(ctx.get());
++                const size_t rsize = llama_state_seq_get_size(ctx.get(), 0);
++                std::vector<uint8_t> rstate(rsize);
++                if (llama_state_seq_get_data(ctx.get(), rstate.data(), rsize, 0) == rsize) {
++                    rolling.model = model; rolling.n_ctx = cp.n_ctx; rolling.n_batch = cp.n_batch;
++                    rolling.tokens.assign(tokens.begin(), tokens.begin() + ib);
++                    rolling.state = std::move(rstate);
++                }
++            }
++            result["prefix_cache"] = {
++                {"hit", hit_rolling || hit_pinned},
++                {"slot", slot_used},
++                {"cached_tokens", cached_n},
++                {"delta_tokens", ib - cached_n},
++                {"rolling_tokens", int(rolling.tokens.size())},
++                {"pinned_hits", pinned.hits},
++                {"rolling_hits", rolling.hits},
++            };
++        } else {
++            decode(0, ib, false);
++        }
++        llama_synchronize(ctx.get());
++        const double s_prefix = seconds_since(t); t = std::chrono::steady_clock::now();
++        const bool packed_f16 = ins.value("packed_dtype", std::string("f16")) == "f16";
++        std::vector<uint8_t> packed_kv;
++        const std::vector<uint8_t> * packed_kv_ptr = nullptr;
++        if (ins.contains("inline_b64")) {
++            packed_kv = b64_decode(ins.at("inline_b64").get<std::string>());
++            packed_kv_ptr = &packed_kv;
++        } else if (ins.contains("packed_file")) {
++            const auto fname = ins.at("packed_file").get<std::string>();
++            if (fname.find('/') != std::string::npos || fname.find("..") != std::string::npos)
++                throw std::runtime_error("SWAT invalid packed_file name");
++            packed_kv = read_binary_file(dir / fname);
++            packed_kv_ptr = &packed_kv;
++        }
++        result["insert"] = insert_rows(ctx.get(), dir, ipatch, ib, ic, r0, fr, tokens, packed_kv_ptr, packed_f16);
++        // optional: recurrent state right after the inserted range (packed/inline or legacy files <patch>_RS_R-<l>.f32)
++        // recurrent: true -> R and S; "conv" -> only the short-conv state R (S keeps the prefix state)
++        if (ins.contains("recurrent")) {
++            const auto & rv = ins.at("recurrent");
++            const bool conv = rv.is_string() && rv.get<std::string>() == "conv";
++            if (conv || (rv.is_boolean() && rv.get<bool>())) {
++                std::vector<uint8_t> packed_recr;
++                const std::vector<uint8_t> * packed_recr_ptr = nullptr;
++                const bool recr_f16 = ins.value("recurrent_dtype", ins.value("packed_dtype", std::string("f16"))) == "f16";
++                if (ins.contains("recurrent_inline_b64")) {
++                    packed_recr = b64_decode(ins.at("recurrent_inline_b64").get<std::string>());
++                    packed_recr_ptr = &packed_recr;
++                } else if (ins.contains("recurrent_packed_file")) {
++                    const auto rfname = ins.at("recurrent_packed_file").get<std::string>();
++                    if (rfname.find('/') != std::string::npos || rfname.find("..") != std::string::npos)
++                        throw std::runtime_error("SWAT invalid recurrent_packed_file name");
++                    packed_recr = read_binary_file(dir / rfname);
++                    packed_recr_ptr = &packed_recr;
++                }
++                const bool verify_recr = ins.value("verify_recurrent", packed_recr_ptr == nullptr);
++                result["recurrent_write"] = recurrent_rows(ctx.get(), dir, ipatch, false, conv, packed_recr_ptr, recr_f16, verify_recr);
++            }
++        }
++        const double s_insert = seconds_since(t); t = std::chrono::steady_clock::now();
++        const int suffix_n = n - ib - ic;
++        if (dump_attention) {
++            // 2026-11-30: the capture batch is the last min(128, suffix) tokens (geometry checks use attention.replay)
++            const int cap = std::min(128, suffix_n);
++            if (cap < attention.queries) throw std::runtime_error("insert attention capture: suffix shorter than attention_queries");
++            attention.replay = cap;
++            if (suffix_n > cap) decode(ib + ic, suffix_n - cap, false);
++            attention.active = true;
++            decode(n - cap, cap, true);
++            attention.active = false;
++            result["attention_capture_tokens"] = cap;
++        } else decode(ib + ic, suffix_n, true);
++        result["insert_timing"] = {{"prefix_seconds", s_prefix}, {"insert_seconds", s_insert}, {"suffix_seconds", seconds_since(t)},
++                                   {"skipped_tokens", ic}};
++    } else {
++    // 2026-11-20 "prefix_at": k caches the state after tokens [0,k) (e.g. the document end) instead of the last
++    // n_batch-aligned boundary; allowed with attention capture (the capture is active only on the replay tokens).
++    // Hit and miss decode [k, n-replay) the same way, so all requests with the same prefix_at agree exactly.
++    const int prefix_at = request.value("prefix_at", 0);
++    const bool use_prefix_cache = (request.value("prefix_cache", false) && !dump_attention) || prefix_at > 0;
++    const bool store_exact = use_prefix_cache && prefix_at == 0 && request.value("prefix_store", false);
++    const int prefix_end = n - replay;
++    if (prefix_at < 0 || prefix_at > prefix_end) throw std::runtime_error("SWAT prefix_at out of the prompt prefix");
++    const int aligned = prefix_at > 0 ? prefix_at : (prefix_end / int(cp.n_batch)) * int(cp.n_batch);
++    bool exact_hit = false;
++    for (int p : attention.doc_pos) if (p < 0 || p >= prefix_end) throw std::runtime_error("attention_doc_positions must lie before the replay tokens");
++    if (!attention.doc_pos.empty() && use_prefix_cache) throw std::runtime_error("attention_doc_positions cannot use the prefix cache");
++    attention.doc_active = dump_attention && !attention.doc_pos.empty();
++    if (use_prefix_cache && prefix_at == 0) {
++        // Exact reuse: the state right after decode(0, prefix_end) of an identical earlier request
++        // (stored on "prefix_store": true, e.g. the base prefill). Raw byte copy of a state produced by
++        // the same chunking, so everything that follows is identical to the uncached path.
++        auto & exact = exact_prefix_cache();
++        std::lock_guard<std::mutex> lock(exact.m);
++        if (exact.model == model && exact.n_ctx == cp.n_ctx && exact.n_batch == cp.n_batch &&
++            int(exact.tokens.size()) == prefix_end && std::equal(exact.tokens.begin(), exact.tokens.end(), tokens.begin())) {
++            if (llama_state_seq_set_data(ctx.get(), exact.state.data(), exact.state.size(), 0) != exact.state.size())
++                throw std::runtime_error("SWAT exact prefix restore failed");
++            ++exact.hits; exact_hit = true;
++            result["prefix_cache"] = {{"hit", true}, {"exact", true}, {"aligned_tokens", prefix_end}, {"state_bytes", exact.state.size()}, {"hits", exact.hits}};
++        }
++    }
++    if (exact_hit) {
++    } else if (use_prefix_cache && (prefix_at > 0 || aligned >= int(cp.n_batch))) {
++        auto & cache = prefix_cache();
++        std::lock_guard<std::mutex> lock(cache.m);
++        const bool hit = cache.model == model && cache.n_ctx == cp.n_ctx && cache.n_batch == cp.n_batch &&
++            int(cache.tokens.size()) == aligned && std::equal(cache.tokens.begin(), cache.tokens.end(), tokens.begin());
++        if (hit) {
++            if (llama_state_seq_set_data(ctx.get(), cache.state.data(), cache.state.size(), 0) != cache.state.size())
++                throw std::runtime_error("SWAT prefix cache restore failed");
++            ++cache.hits;
++        } else {
++            decode(0, aligned, false);
++            llama_synchronize(ctx.get());
++            const size_t size = llama_state_seq_get_size(ctx.get(), 0);
++            std::vector<uint8_t> state(size);
++            if (llama_state_seq_get_data(ctx.get(), state.data(), size, 0) != size) throw std::runtime_error("SWAT prefix cache snapshot failed");
++            cache.model = model; cache.n_ctx = cp.n_ctx; cache.n_batch = cp.n_batch;
++            cache.tokens.assign(tokens.begin(), tokens.begin() + aligned);
++            cache.state = std::move(state);
++            ++cache.misses;
++        }
++        decode(aligned, prefix_end - aligned, false);
++        result["prefix_cache"] = {{"hit", hit}, {"exact", false}, {"aligned_tokens", aligned}, {"state_bytes", cache.state.size()},
++                                  {"hits", cache.hits}, {"misses", cache.misses}};
++    } else {
++        decode(0, prefix_end, false);
++        if (use_prefix_cache) result["prefix_cache"] = {{"hit", false}, {"exact", false}, {"aligned_tokens", 0}};
++    }
++    if (store_exact && !exact_hit) {
++        llama_synchronize(ctx.get());
++        const size_t size = llama_state_seq_get_size(ctx.get(), 0);
++        std::vector<uint8_t> state(size);
++        if (llama_state_seq_get_data(ctx.get(), state.data(), size, 0) != size) throw std::runtime_error("SWAT exact prefix snapshot failed");
++        auto & exact = exact_prefix_cache();
++        std::lock_guard<std::mutex> lock(exact.m);
++        exact.model = model; exact.n_ctx = cp.n_ctx; exact.n_batch = cp.n_batch;
++        exact.tokens.assign(tokens.begin(), tokens.begin() + prefix_end);
++        exact.state = std::move(state);
++        result["prefix_cache"]["stored_exact"] = true;
++    }
++    if (dump_prefix_kv) {
++        cache_rows(ctx.get(), dir, n - replay, patch, false, true, window - replay);
++        result["prefix_kv_rows"] = window - replay;
++    }
++    if (prefill_only) {
++        result["content"] = "";
++        result["generated_tokens"] = json::array();
++        result["finish_reason"] = "prefill_only";
++        return result;
++    }
++    if (patch != "none") result["prefix_write"] = cache_rows(ctx.get(), dir, n, patch, false, false, window, replay);
++    if (patch_recurrent) result["recurrent_write"] = recurrent_rows(ctx.get(), dir, patch, false);
++    attention.doc_active = false;
++    attention.active = dump_attention;
++    decode(n - replay, replay, true);
++    attention.active = false;
++    }
++    result["prefill_seconds"] = seconds_since(t_prefill0);
++    if (dump_attention) {
++        if (!attention.error.empty() || attention.layers != 12) throw std::runtime_error("attention capture failed: " + attention.error + "; layers=" + std::to_string(attention.layers));
++        if (attention.indexer && attention.indexer_metadata.size() != 24) throw std::runtime_error("indexer capture failed: " + std::to_string(attention.indexer_metadata.size()) + " of 24 tensors");
++        result["attention"] = {{"version", "native-fa-input-output-v1"}, {"layers", attention.metadata},
++            {"query_begin_position", n - attention.queries}, {"query_count", attention.queries}, {"prompt_tokens", n},
++            {"basis", "actual flash-attention inputs and output; cache Hadamard basis"}, {"layer_assignment", "12 full-attention ops in execution order, layers3+4*i"}};
++        if (attention.indexer) result["attention"]["indexer"] = attention.indexer_metadata;
++        if (!attention.doc_pos.empty()) result["attention"]["doc"] = attention.doc_metadata;
++        if (std::filesystem::is_symlink(attention.dir / "manifest.json")) throw std::runtime_error("attention manifest symlinks are not allowed");
++        std::ofstream output(attention.dir / "manifest.json");
++        output << result["attention"].dump(2);
++        if (!output) throw std::runtime_error("attention manifest write failed");
++    }
++    if (patch != "none" && replay == 1) result["last_write"] = cache_rows(ctx.get(), dir, n, patch, true, false, window);
++    result["replay_tokens"] = replay;
++    if (request.value("dump_prompt_kv", false)) {
++        cache_rows(ctx.get(), dir, n, patch, false, true, window);
++        result["prompt_kv_saved"] = true;
++    }
++    if (score && request.value("score_batched", false)) {
++        // Fast verification: teacher-force the whole expected continuation in ONE batch and compare the
++        // unconstrained argmax at every position with the expected token (stricter than a grammar-constrained
++        // greedy readout: if every argmax equals the expected legal token, greedy decoding emits the same text).
++        if (!score_rows.empty()) throw std::runtime_error("score_batched does not capture logit rows");
++        const int m = int(score_tokens.size());
++        json argmax_tokens = json::array();
++        int first_mismatch = -1;
++        // With "sampling" the choice at every position is made by the SAME sampler chain as the generation
++        // path (grammar-constrained), fed with the teacher-forced prefix, so a match at all positions means
++        // the autoregressive readout would emit exactly this text (up to batch-vs-single-token numerics).
++        std::unique_ptr<common_sampler, decltype(&common_sampler_free)> vsampler(nullptr, common_sampler_free);
++        if (request.contains("sampling")) {
++            auto parsed = server_schema::eval_llama_cmpl_schema(vocab, params, {}, request.at("sampling"));
++            vsampler.reset(common_sampler_init(model, parsed.sampling));
++            if (!vsampler) throw std::runtime_error("SWAT verify sampler init failed");
++            for (auto token : tokens) common_sampler_accept(vsampler.get(), token, false);
++        }
++        auto row = [&](int idx, int i) {
++            llama_token chosen;
++            if (vsampler) chosen = common_sampler_sample(vsampler.get(), ctx.get(), idx);
++            else {
++                const float * logits = llama_get_logits_ith(ctx.get(), idx);
++                if (!logits) throw std::runtime_error("SWAT scoring logits missing");
++                chosen = llama_token(std::max_element(logits, logits + n_vocab) - logits);
++            }
++            argmax_tokens.push_back(chosen);
++            if (chosen != score_tokens[i] && first_mismatch < 0) first_mismatch = i;
++            if (vsampler && first_mismatch < 0) common_sampler_accept(vsampler.get(), score_tokens[i], true);
++        };
++        row(-1, 0);
++        if (m > 1) {
++            auto b = llama_batch_init(m - 1, 0, 1);
++            for (int i = 0; i < m - 1; ++i) {
++                b.token[i] = score_tokens[i]; b.pos[i] = n + i;
++                b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = true;
++            }
++            b.n_tokens = m - 1;
++            const int rc = llama_decode(ctx.get(), b);
++            if (rc) { llama_batch_free(b); throw std::runtime_error("SWAT batched scoring decode failed"); }
++            for (int i = 0; i < m - 1 && first_mismatch < 0; ++i) row(i, i + 1);
++            llama_batch_free(b);
++        }
++        result["score"] = {{"version", "native-teacher-forcing-batched-v1"}, {"tokens", score_tokens}, {"argmax_tokens", argmax_tokens},
++            {"all_argmax_match", first_mismatch < 0}, {"first_mismatch", first_mismatch}, {"grammar_applied", bool(vsampler)}};
++        result["content"] = "";
++        result["generated_tokens"] = json::array();
++        result["finish_reason"] = "teacher_forced";
++        result["kv_injected"] = patch != "none";
++        return result;
++    }
++    if (score) {
++        json logprobs = json::array();
++        json argmax_tokens = json::array();
++        json captured_rows = json::array();
++        std::vector<float> captured;
++        captured.reserve(score_rows.size() * size_t(n_vocab));
++        double sum = 0;
++        for (size_t i = 0; i < score_tokens.size(); ++i) {
++            const float * logits = llama_get_logits_ith(ctx.get(), -1);
++            if (!logits) throw std::runtime_error("SWAT scoring logits missing");
++            const auto best = std::max_element(logits, logits + n_vocab);
++            if (!std::isfinite(*best)) throw std::runtime_error("SWAT scoring logits are not finite");
++            double partition = 0;
++            for (int j = 0; j < n_vocab; ++j) {
++                if (!std::isfinite(logits[j])) throw std::runtime_error("SWAT scoring logits are not finite");
++                partition += std::exp(double(logits[j]) - *best);
++            }
++            const double lp = double(logits[score_tokens[i]]) - *best - std::log(partition);
++            if (!std::isfinite(lp)) throw std::runtime_error("SWAT scoring logprob is not finite");
++            logprobs.push_back(lp);
++            argmax_tokens.push_back(best - logits);
++            sum += lp;
++            if (score_rows.count(int(i))) {
++                captured.insert(captured.end(), logits, logits + n_vocab);
++                captured_rows.push_back(i);
++            }
++            tokens.push_back(score_tokens[i]);
++            if (i + 1 < score_tokens.size()) decode(n + int(i), 1, true);
++        }
++        if (!captured.empty()) {
++            const auto path = dir / "score_logits.f32";
++            if (std::filesystem::is_symlink(path)) throw std::runtime_error("SWAT score logits symlinks are not allowed");
++            write_f32(path, captured);
++        }
++        result["score"] = {{"version", "native-teacher-forcing-v1"}, {"tokens", score_tokens}, {"logprobs", logprobs},
++            {"sum_logprob", sum}, {"mean_nll", -sum / score_tokens.size()}, {"argmax_tokens", argmax_tokens},
++            {"vocab_size", n_vocab}, {"captured_rows", captured_rows}, {"logits_dtype", "f32"},
++            {"logits_file", captured.empty() ? "" : "score_logits.f32"}, {"pre_sampling", true}, {"grammar_applied", false}};
++        result["content"] = "";
++        result["generated_tokens"] = json::array();
++        result["finish_reason"] = "teacher_forced";
++        result["kv_injected"] = patch != "none";
++        return result;
++    }
++    std::string output;
++    std::vector<llama_token> generated;
++    std::unique_ptr<common_sampler, decltype(&common_sampler_free)> sampler(nullptr, common_sampler_free);
++    if (request.contains("sampling")) {
++        auto parsed = server_schema::eval_llama_cmpl_schema(vocab, params, {}, request.at("sampling"));
++        sampler.reset(common_sampler_init(model, parsed.sampling));
++        if (!sampler) throw std::runtime_error("SWAT executor sampler init failed");
++        for (auto token : tokens) common_sampler_accept(sampler.get(), token, false);
++    }
++    const auto t_gen0 = std::chrono::steady_clock::now();
++    for (int i = 0; i < ngen; ++i) {
++        const float * logits = llama_get_logits_ith(ctx.get(), -1);
++        llama_token token = sampler ? common_sampler_sample(sampler.get(), ctx.get(), -1)
++            : std::max_element(logits, logits + llama_vocab_n_tokens(vocab)) - logits;
++        if (llama_vocab_is_eog(vocab, token)) { result["finish_reason"] = "stop"; break; }
++        if (sampler) common_sampler_accept(sampler.get(), token, true);
++        generated.push_back(token);
++        output += common_token_to_piece(vocab, token, true);
++        tokens.push_back(token);
++        decode(n + i, 1, true);
++    }
++    result["gen_seconds"] = seconds_since(t_gen0);
++    result["content"] = output;
++    result["generated_tokens"] = generated;
++    if (!result.contains("finish_reason")) result["finish_reason"] = "length";
++    result["kv_injected"] = patch != "none";
++    return result;
++}
++}

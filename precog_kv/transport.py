@@ -1,0 +1,149 @@
+"""Unified llama.cpp transport client for BOTH single-node (2 local llama-servers) and multi-node cluster (:8090 RDMA)."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+class LlamaEndpoint:
+    """HTTP client for a llama-server instance with PreCogKV (/swat) + /v1/decisions + /v1/chat/completions."""
+
+    def __init__(
+        self,
+        main_url: str,
+        decider_url: str,
+        swat_dir: str | Path | None = None,
+        swat_token: str | None = None,
+        main_model: str = "qwen3.8-flash-next",
+        timeout: int = 300,
+    ):
+        self.main_url = main_url.rstrip("/")
+        self.decider_url = decider_url.rstrip("/")
+        self.main_model = main_model
+        self.timeout = timeout
+        self.swat_dir = Path(swat_dir) if swat_dir else Path(os.environ.get("LLAMA_SWAT_DIR", "/tmp/precog_kv_ipc"))
+        self.swat_dir.mkdir(parents=True, exist_ok=True)
+        self.swat_token = swat_token or self._load_or_create_token()
+
+    def _load_or_create_token(self) -> str:
+        auth_file = self.swat_dir / ".authorization.json"
+        if auth_file.exists():
+            try:
+                cfg = json.loads(auth_file.read_text())
+                if cfg.get("expires", 0) > time.time() and len(cfg.get("token", "")) >= 64:
+                    return cfg["token"]
+            except Exception:
+                pass
+        tok = os.urandom(32).hex()
+        auth_file.write_text(json.dumps({"token": tok, "expires": int(time.time()) + 86400 * 365}, indent=2))
+        return tok
+
+    @classmethod
+    def from_single_node(
+        cls,
+        main_url: str = "http://127.0.0.1:8081",
+        decider_url: str = "http://127.0.0.1:8082",
+        swat_dir: str | Path | None = None,
+        main_model: str = "qwen3.8-flash-next",
+    ) -> "LlamaEndpoint":
+        """Connect directly to two standalone llama-server instances (no cluster daemon required)."""
+        return cls(main_url=main_url, decider_url=decider_url, swat_dir=swat_dir, main_model=main_model)
+
+    @classmethod
+    def from_cluster(
+        cls,
+        cluster_url: str = "http://127.0.0.1:8090",
+        main_model_id: str = "qwen3.8-flash-next-split-mtp",
+        decider_model_id: str = "pplx-decider-flash-spark",
+        swat_dir: str | Path | None = None,
+    ) -> "LlamaEndpoint":
+        """Auto-discover Main and Decider child ports from a llama-cluster router (:8090)."""
+        with urllib.request.urlopen(f"{cluster_url.rstrip('/')}/models", timeout=10) as r:
+            data = json.loads(r.read().decode()).get("data", [])
+        loaded = {m["id"]: m.get("status", {}).get("value") for m in data}
+        if loaded.get(main_model_id) != "loaded" or loaded.get(decider_model_id) != "loaded":
+            raise RuntimeError(f"Cluster models not loaded: {loaded}")
+
+        # Discover local listening ports of llama-server child processes
+        ps_out = subprocess.check_output(["ps", "-eo", "pid,command"]).decode(errors="ignore")
+        main_port = dec_port = None
+        for line in ps_out.splitlines():
+            if "llama-server" not in line or "--port" not in line:
+                continue
+            pm = re.search(r"--port\s+(\d+)", line)
+            if not pm:
+                continue
+            port = int(pm.group(1))
+            if decider_model_id in line or "decider-flash" in line:
+                dec_port = port
+            elif main_model_id in line or "qwen3.8" in line.lower() or "qwen38" in line.lower():
+                main_port = port
+        if not main_port or not dec_port:
+            raise RuntimeError(f"Could not auto-discover child ports (main={main_port}, dec={dec_port})")
+        return cls(
+            main_url=f"http://127.0.0.1:{main_port}",
+            decider_url=f"http://127.0.0.1:{dec_port}",
+            swat_dir=swat_dir,
+            main_model=main_model_id,
+        )
+
+    def _post(self, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
+        h = {"Content-Type": "application/json"}
+        if headers:
+            h.update(headers)
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=h)
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def swat(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        base = self.main_url if target == "main" else self.decider_url
+        return self._post(f"{base}/internal/swat", payload, headers={"X-SWAT-Token": self.swat_token})
+
+    def tokenize(self, target: str, text: str) -> list[int]:
+        base = self.main_url if target == "main" else self.decider_url
+        return self._post(f"{base}/tokenize", {"content": text, "add_special": False, "parse_special": True})["tokens"]
+
+    def decide(self, context: str, questions: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], float]:
+        t0 = time.monotonic()
+        out = self._post(f"{self.decider_url}/v1/decisions", {"state": context, "questions": questions})
+        return out["answers"], time.monotonic() - t0
+
+    def chat_completions(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        enable_thinking: bool = True,
+        reasoning_budget: int = -1,
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+    ) -> tuple[dict[str, Any], float]:
+        t0 = time.monotonic()
+        body: dict[str, Any] = {
+            "model": self.main_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        }
+        if tools:
+            body["tools"] = tools
+        if enable_thinking and reasoning_budget >= 0:
+            body["reasoning_budget"] = reasoning_budget
+        out = self._post(f"{self.main_url}/v1/chat/completions", body)
+        return out, time.monotonic() - t0
+
+    def health(self) -> dict[str, Any]:
+        res = {}
+        for name, url in (("main", self.main_url), ("decider", self.decider_url)):
+            try:
+                with urllib.request.urlopen(f"{url}/health", timeout=5) as r:
+                    res[name] = {"url": url, "ok": r.status == 200}
+            except Exception as exc:
+                res[name] = {"url": url, "ok": False, "error": str(exc)}
+        return res

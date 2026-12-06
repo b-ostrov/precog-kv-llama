@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "precog-kv"
+version = "1.0.0"
+description = "PreCogKV: Precognitive KV-Cache Injection & Latent Prefill Teleportation for llama.cpp (single-node & RDMA cluster)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.2",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.23",
+]
+
+[project.urls]
+Homepage = "https://github.com/b-ostrov/precog-kv-llama"
+Repository = "https://github.com/b-ostrov/precog-kv-llama"
+Weights = "https://huggingface.co/B-ostrov/PreCogKV-v1.0-Decider4B-Qwen38"
+
+[project.scripts]
+precog-kv = "precog_kv.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["precog_kv*"]
