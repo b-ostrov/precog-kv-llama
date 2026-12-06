@@ -236,7 +236,7 @@ def compose_gif() -> None:
     D_bm = np.sqrt((XX - MAIN_X) ** 2 + (YY - BOT_Y) ** 2)
     D_dec = np.sqrt((XX - DEC_X) ** 2 + (YY - BOT_Y) ** 2)
 
-    f_h, f_m, f_s = load_font(15), load_font(11), load_font(10)
+    f_h, f_m, f_s = load_font(16), load_font(12), load_font(11)
 
     B1, B2 = 60, 54
     TOTAL = B1 + B2
@@ -396,21 +396,21 @@ def compose_gif() -> None:
             dr.rectangle((x - 4, y - 2, x + (bb[2] - bb[0]) + 4, y + (bb[3] - bb[1]) + 2), fill=5)
             dr.text((x, y), txt, fill=fg, font=f_s)
 
-        dr.text((18, 13), "PRECOG-KV 1.0", fill=245, font=f_h)
-        dr.text((164, 16), hdr_sub, fill=int(105 + 115 * env), font=f_m)
+        dr.text((18, 12), "PRECOG-KV 1.0", fill=250, font=f_h)
+        dr.text((170, 15), hdr_sub, fill=int(155 + 95 * env), font=f_m)
 
-        pill(32, 344, usr_lbl, 225)
-        pill(216, 56, "STANDARD LLM  (1 lone model)", 165)
-        pill(582, 60, "MAIN MODEL", 175)
-        pill(726, 136, top_st, 155)
+        pill(26, 344, usr_lbl, 240)
+        pill(216, 54, "STANDARD LLM  (1 lone model)", 205)
+        pill(582, 58, "MAIN MODEL", 215)
+        pill(724, 134, top_st, 200)
 
-        pill(216, 286, "PRECOG-KV 1.0  (fast intuition + deep thinker)", 245)
-        pill(268, 468, dec_st, 238 if b1 else 135)
-        pill(424, 356, gap_st, 238 if b1 else 120)
-        pill(582, 292, "MAIN MODEL", 245)
-        pill(726, 368, bot_st, 245)
+        pill(216, 284, "PRECOG-KV 1.0  (fast intuition + deep thinker)", 250)
+        pill(266, 468, dec_st, 248 if b1 else 185)
+        pill(422, 354, gap_st, 248 if b1 else 175)
+        pill(582, 290, "MAIN MODEL", 250)
+        pill(724, 366, bot_st, 250)
 
-        dr.text((18, H - 22), "Confident -> silent KV premonition (no text, 0 think)   ·   Unsure -> steps back, Main studies on its own", fill=130, font=f_s)
+        dr.text((18, H - 23), "Confident -> silent KV premonition (no text, 0 think)   ·   Unsure -> steps back, Main studies on its own", fill=185, font=f_s)
 
         if fi in previews and SCR.exists():
             img.save(SCR / f"deskbuddy_f{fi:03d}.png")

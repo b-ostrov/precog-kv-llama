@@ -3,12 +3,12 @@
 **Precognitive KV-Cache Injection & Latent Prefill Teleportation for `llama.cpp`** — runs on **both single-machine setups** (1 Mac / 1 Linux GPU) **and multi-node RPC/RDMA clusters** (e.g. Mac Studio + NVIDIA DGX Spark over ConnectX-5 RoCEv2).
 
 <p align="center">
-  <img src="assets/precog_kv_lattice.gif" alt="PreCogKV 1.0 — High-confidence premonition vs low-confidence pause and study (B&W Dot-Lattice Art)" width="920">
+  <img src="assets/precog_kv_lattice.gif" alt="PreCogKV 1.0 — High-confidence premonition vs low-confidence pause and study (B&W Dot-Lattice Art)" width="840">
 </p>
 
-> *"It happens: you're standing in front of the coffee machine, and your hand just reaches for 'Americano,' even though you hadn't even thought, 'What would be good with that.' It's a confidence that's grown out of a hundred previous mornings. And sometimes it's the opposite: you see a new word on the packaging, and your brain goes, 'Wait, what is this? I need to figure it out.' And you're no longer acting — you're learning.*
+> *It happens: you're standing in front of the coffee machine, and your hand just reaches for 'Americano,' even though you hadn't even thought, 'What would be good with that.' It's a confidence that's grown out of a hundred previous mornings. And sometimes it's the opposite: you see a new word on the packaging, and your brain goes, 'Wait, what is this? I need to figure it out.' And you're no longer acting — you're learning.*
 >
-> *In PreCogKV, this is exactly the mechanism at play. **Decider** is that very quick mind: it looks, feels confident, and makes the decision. And **Main** is 'the one who knows how to doubt': if the confidence is high, it acts immediately; if it's low, it takes a pause and goes to study on its own. And the most interesting thing is: the decision doesn't come in text form. It fits right into the model's internal representations — as if the model itself came up with it. Like a premonition..."*
+> *In PreCogKV, this is exactly the mechanism at play. **Decider** is that very quick mind: it looks, feels confident, and makes the decision. And **Main** is 'the one who knows how to doubt': if the confidence is high, it acts immediately; if it's low, it takes a pause and goes to study on its own. And the most interesting thing is: the decision doesn't come in text form. It fits right into the model's internal representations — as if the model itself came up with it. Like a premonition...*
 
 ---
 
@@ -26,7 +26,7 @@ Instead of forcing a small routing model to emit text directives (paying generat
 ## The Problem We Solve
 
 <p align="center">
-  <img src="assets/chart_problem_solution.png" alt="What Problem PreCogKV Solves" width="920">
+  <img src="assets/chart_problem_solution.png" alt="What Problem PreCogKV 1.0 Solves" width="760">
 </p>
 
 Agentic workflows on large hybrid reasoning models hit two severe bottlenecks:
@@ -35,31 +35,34 @@ Agentic workflows on large hybrid reasoning models hit two severe bottlenecks:
 
 **PreCogKV 1.0** solves both simultaneously with **three lightweight modules (`1.72 GB` total, `0 GB` kNN)**:
 
-| Production Module (v1.0) | Params / Size | What It Does | Real `llama-server Q4_K_XL` Score |
+| Production Module (v1.0) | Size | What It Does | Real `Q4_K_XL` Score |
 |---|---:|---|---:|
-| **PreCogKV Steering Projector 1.0** (`precog_projector_v1.0.safetensors`) | 130.8M · 499 MB | Writes `K=16` token-aligned virtual QSA KV+Indexer slots before Main's assistant header (**0 text directives**, **0 GDN mutation**, **26.9 ms MPS**) | **342 / 343 (99.71%)** OOD · **100%** zero-shot new tools |
-| **PreCogKV Structured Mapper 1.0** (`precog_mapper_{trunk,khead,vhead}_v1.0.safetensors`) | 1.03 GB · **0 GB kNN** | Translates 8 layers of the 4B Decider into Main's 12 QSA layers + indexer keys (`tail=256`), skipping 85–95% of structured payload prefill | **478 / 479 (99.79%)** (`118/118 = 100%` 12 EN+RU domains) |
-| **PreCogKV Format Gate 1.0** | `< 0.1 ms` CPU | Deterministic structured-vs-prose gate ensuring unstructured prose always uses native prefill | **158 / 158 (100.0%)** (`0%` false prose maps) |
+| **Steering Projector 1.0**<br>`precog_projector_v1.0.safetensors` | 523&nbsp;MB | Writes `K=16` token-aligned virtual QSA KV+Indexer slots (**0 text directives**, **0 GDN touch**, **26.9&nbsp;ms MPS**) | **342/343**<br>*(99.71% OOD)* |
+| **Structured Mapper 1.0**<br>`precog_mapper_{trunk,khead,vhead}_v1.0.safetensors` | 1.07&nbsp;GB<br>*(0&nbsp;GB kNN)* | Translates 8 layers of the 4B Decider into Main's 12 QSA layers + indexer (`tail=256`), skipping 85–95% of structured prefill | **478/479**<br>*(99.79% OOD)* |
+| **Format Gate 1.0**<br>`precog_kv/format_gate.py` | &lt;0.1&nbsp;ms<br>*(CPU)* | Deterministic structured-vs-prose gate ensuring unstructured prose always uses native prefill | **158/158**<br>*(100.0%)* |
+
+---
+
+## Live Benchmarks (`N = 250` Tasks · 750 RDMA Runs · 8 Tracks)
 
 <p align="center">
-  <img src="assets/chart_benchmark_250.png" alt="PreCogKV 1.0 — 250-Task Live Cluster Release Benchmark" width="920">
+  <img src="assets/chart_benchmark_250.png" alt="PreCogKV 1.0 — 250-Task Live Cluster Release Benchmark" width="780">
 </p>
 
-### 250-Task Live RDMA Cluster Summary (`750` runs · 8 tracks · EN+RU)
-
-| Mode | Pass Rate | Avg Compute | Speedup vs Think | Avg Main GPU | Avg Think Tok | Skipped Prefill | Hijacked Tools |
+| Mode | Pass Rate | Avg Compute | Speedup | Main GPU | Think Tok | Skipped Prefill | Hijacks |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`PreCogKV 1.0`** | **229/250 (91.6%)** *(236/250 = 94.4% w/ `respect_reasoning`)* | **7.93s** | **1.53×** *(**2.58×** Live MCP)* | **5.03s** *(2.42× less)* | **10.1** *(15.6× less)* | **327,778** | **0** |
-| `decider_main_text` | 244/250 (97.6%) | 11.11s | 1.09× | 9.92s | 41.2 | 0 | 0 |
-| `main_think` | 241/250 (96.4%) | 12.15s | 1.00× | 12.15s | 157.9 | 0 | 1 |
+| **`PreCogKV 1.0`** | **229/250** *(91.6%)*<br>**236/250** *(94.4%\*)* | **7.93s** | **1.53×**<br>*(**2.58×** MCP)* | **5.03s**<br>*(2.42× less)* | **10.1**<br>*(15.6× less)* | **327,778** | **0** |
+| `decider_main_text` | 244/250 *(97.6%)* | 11.11s | 1.09× | 9.92s | 41.2 | 0 | 0 |
+| `main_think` | 241/250 *(96.4%)* | 12.15s | 1.00× | 12.15s | 157.9 | 0 | 1 |
 
-**Transport v2 + `respect_reasoning` Micro-Verification (Live RDMA):**
+*\* Base 250-task sweep forced `think=0`; enabling `respect_reasoning=True` (default in `v1.0`) recovered **7/7 (100%)** audited reasoning & multi-step chain misses (`R06`, `R10`, `R12`, `R26`, `C02`, `C06`, `C11`) — including turning `C11`'s `102.8s` loop into a `39.6s` clean pass!*
+
+**Transport v2 Micro-Verification (Live RDMA):**
 - **Persistent `llama_context` + zero-disk inline `fp16` Projector IPC:** `ctx_init` **11.4× faster** (`26.3 ms → 2.3 ms` Decider, `78.0 ms → 7.9 ms` Main), **0 disk files**, `-108 ms` per turn.
 - **2-file packed `fp16` Mapper IPC (vs 108 `.f32` files):** KV insert **2.12× faster** (`150.0 ms → 70.8 ms`), `4/4 (100%)` exact match, `-259 ms` per mapped turn.
-- **Reasoning-aware policy recovery:** **7 / 7 (100%)** of audited reasoning & multi-step misses (`R06`, `R10`, `R12`, `R26`, `C02`, `C06`, `C11`) recovered — including turning `C11`'s `102.8s` loop into a `39.6s` clean pass!
 
 <p align="center">
-  <img src="assets/chart_offline_verification.png" alt="Real llama-server Q4_K_XL Verification" width="920">
+  <img src="assets/chart_offline_verification.png" alt="Real llama-server Q4_K_XL Component Verification" width="760">
 </p>
 
 ---
@@ -133,7 +136,7 @@ print(resp.choices[0].message)
 
 ---
 
-## Live Benchmarks & Documentation
+## Documentation
 
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Complete 250-task (`750`-run, 8-track, EN+RU) live cluster benchmark + Transport v2 micro-verification.
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Deep dive into token-aligned KV projection, `q8_0` Hadamard rotation, `qwen4exp` DSA `k-pool` invalidation, and 2-slot prefix caching.
