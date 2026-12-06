@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import shutil
 import time
 import uuid
@@ -55,11 +56,49 @@ def _tool_summary(t: dict[str, Any]) -> str:
 
 
 def _decider_context(messages: list[dict[str, Any]], max_tool_chars: int = 2400) -> str:
-    trimmed = [
-        dict(m, content=str(m.get("content", ""))[:max_tool_chars]) if m.get("role") == "tool" else m
-        for m in messages
-    ]
+    trimmed = []
+    for m in messages:
+        if m.get("role") == "tool":
+            raw_c = str(m.get("content", ""))
+            if len(raw_c) > max_tool_chars:
+                c = (
+                    raw_c[:max_tool_chars]
+                    + f"\n[TRUNCATED: showing {max_tool_chars} of {len(raw_c)} chars — "
+                    + "call the tool again with next offset/page if more data is needed]"
+                )
+            else:
+                c = raw_c
+            trimmed.append(dict(m, content=c))
+        else:
+            trimmed.append(m)
     return json.dumps({"conversation": trimmed}, ensure_ascii=False)
+
+
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_FETCH_TOOL_RE = re.compile(r"(fetch|http|url|web_get|browse|scrape|curl)", re.IGNORECASE)
+
+
+def _needs_url_fetch_guard(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    chosen: str,
+) -> bool:
+    """P2 URL guard: never suppress a fetch tool when the latest user turn contains an explicit URL."""
+    if chosen != "no_tool" or not tools or not messages:
+        return False
+    last_user_idx = -1
+    last_user_text = ""
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "user":
+            last_user_idx = i
+            last_user_text = str(messages[i].get("content", ""))
+            break
+    if last_user_idx < 0 or not _URL_RE.search(last_user_text):
+        return False
+    # Only fire before a tool has already been executed for this user turn
+    if any(m.get("role") == "tool" for m in messages[last_user_idx + 1:]):
+        return False
+    return any(_FETCH_TOOL_RE.search(str(t.get("function", {}).get("name", ""))) for t in tools)
 
 
 class PreCogKVRuntime:
@@ -76,6 +115,9 @@ class PreCogKVRuntime:
         mapper_tail: int = 256,
         n_ctx_pinned: int = 32768,
         use_transport_v2: bool = True,
+        use_single_pass_h31: bool = True,
+        h31_mode: str = "state_end",
+        use_speculative: bool = True,
     ):
         self.ep = endpoint
         self.bundle = load_precog_bundle(bundle_dir, device=device)
@@ -94,6 +136,9 @@ class PreCogKVRuntime:
         self.mapper_tail = mapper_tail
         self.n_ctx_pinned = n_ctx_pinned
         self.use_transport_v2 = use_transport_v2
+        self.use_single_pass_h31 = use_single_pass_h31
+        self.h31_mode = h31_mode
+        self.use_speculative = use_speculative
         # Pre-pack recurrent constants once in RAM for zero-overhead Mapper Transport v2
         self._packed_recr_f16 = pack_recurrent_buffer(
             self.bundle["gconv_r"], self.bundle["rs_layers"], self.bundle["s_mean"], conv_only=False, dtype="f16",
@@ -114,25 +159,47 @@ class PreCogKVRuntime:
         elif self.dev == "cuda":
             torch.cuda.synchronize()
 
+    @staticmethod
+    def _decode_h31(h31_b64: str | None) -> np.ndarray | None:
+        if not h31_b64:
+            return None
+        vec = np.frombuffer(base64.b64decode(h31_b64), dtype=np.float32).copy()
+        return vec if vec.shape == (2560,) else None
+
     def decide(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
-        """Run Spark/Local Decider (4B non-causal) to pick next action + reasoning level."""
+        """Run Spark/Local Decider (4B non-causal) to pick next action + reasoning level (+ single-pass H-31)."""
         state = _decider_context(messages)
+        want_h31 = self.use_transport_v2 and self.use_single_pass_h31
         if not tools:
-            ans, s_dec = self.ep.decide(state, {
-                "reasoning": dict(type="choice", instructions=REASONING_INSTR, criteria=REASONING_CRITERIA),
-            })
+            if want_h31:
+                ans, s_dec, h31_b64 = self.ep.decide(
+                    state,
+                    {"reasoning": dict(type="choice", instructions=REASONING_INSTR, criteria=REASONING_CRITERIA)},
+                    return_h31=True, h31_mode=self.h31_mode,
+                )
+            else:
+                ans, s_dec = self.ep.decide(state, {
+                    "reasoning": dict(type="choice", instructions=REASONING_INSTR, criteria=REASONING_CRITERIA),
+                })
+                h31_b64 = None
             return dict(
                 tool="no_tool", confidence=1.0, margin=1.0, confident=True,
                 reasoning=ans["reasoning"]["choice"], seconds=s_dec,
+                h31=self._decode_h31(h31_b64),
             )
 
         # Flat single-pass for <=12 tools; chunked 2-pass group routing for large tool catalogs (e.g. 40+ MCP tools)
         if len(tools) <= 12:
             criteria = {"no_tool": NO_TOOL_DESC} | {f"tool_{i}": _tool_summary(t) for i, t in enumerate(tools)}
-            ans, s_dec = self.ep.decide(state, {
+            q_map = {
                 "action": dict(type="choice", instructions=ACTION_INSTR, criteria=criteria),
                 "reasoning": dict(type="choice", instructions=REASONING_INSTR, criteria=REASONING_CRITERIA),
-            })
+            }
+            if want_h31:
+                ans, s_dec, h31_b64 = self.ep.decide(state, q_map, return_h31=True, h31_mode=self.h31_mode)
+            else:
+                ans, s_dec = self.ep.decide(state, q_map)
+                h31_b64 = None
             act = ans["action"]
             probs = sorted(act["probabilities"].values(), reverse=True)
             conf = float(act["probabilities"][act["choice"]])
@@ -141,6 +208,7 @@ class PreCogKVRuntime:
             return dict(
                 tool=chosen, confidence=conf, margin=margin, confident=(conf >= self.confidence_threshold),
                 reasoning=ans["reasoning"]["choice"], seconds=s_dec,
+                h31=self._decode_h31(h31_b64),
             )
 
         # Group tools in chunks of 8
@@ -155,9 +223,12 @@ class PreCogKVRuntime:
         })
         avail = groups[int(a1["group"]["choice"].split("_")[1])]
         criteria = {"no_tool": NO_TOOL_DESC} | {f"tool_{i}": _tool_summary(t) for i, t in enumerate(avail)}
-        a2, s2 = self.ep.decide(state, {
-            "action": dict(type="choice", instructions=ACTION_INSTR, criteria=criteria),
-        })
+        q2 = {"action": dict(type="choice", instructions=ACTION_INSTR, criteria=criteria)}
+        if want_h31:
+            a2, s2, h31_b64 = self.ep.decide(state, q2, return_h31=True, h31_mode=self.h31_mode)
+        else:
+            a2, s2 = self.ep.decide(state, q2)
+            h31_b64 = None
         act = a2["action"]
         probs = sorted(act["probabilities"].values(), reverse=True)
         conf = float(act["probabilities"][act["choice"]])
@@ -166,6 +237,7 @@ class PreCogKVRuntime:
         return dict(
             tool=chosen, confidence=conf, margin=margin, confident=(conf >= self.confidence_threshold),
             reasoning=a1["reasoning"]["choice"], seconds=s1 + s2,
+            h31=self._decode_h31(h31_b64),
         )
 
     def _decider_h31(self, messages: list[dict[str, Any]]) -> tuple[np.ndarray, float, dict[str, Any]]:
@@ -301,6 +373,7 @@ class PreCogKVRuntime:
                 id=ident_m, op="generate", prompt=prep["prompt"], patch="none",
                 tail=min(len(full_toks) - 1, self.mapper_tail), replay=1, n_predict=max_tokens, sampling=prep,
                 prefix_cache=(prefix_at > 0), prefix_at=prefix_at, reuse_ctx=self.use_transport_v2,
+                speculative=self.use_speculative,
                 insert=ins_spec,
             )
             if prefix_at > 0 or self.use_transport_v2:
@@ -327,6 +400,7 @@ class PreCogKVRuntime:
             prefix_cache=o.get("prefix_cache"),
             ctx_cache_main=o.get("ctx_cache"),
             ctx_cache_dec=o_d.get("ctx_cache"),
+            speculative=o.get("speculative"),
         )
 
     def run_projector(
@@ -338,6 +412,7 @@ class PreCogKVRuntime:
         margin: float,
         max_tokens: int = 512,
         prefix_at: int = 0,
+        dec_vec: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Inject 16 token-aligned QSA KV+Indexer virtual slots (zero text directive, zero GDN touch, zero disk I/O in v2)."""
         t0 = time.monotonic()
@@ -353,7 +428,11 @@ class PreCogKVRuntime:
         pre_ids = self.ep.tokenize("main", r_pre)
         L_pre = len(pre_ids)
 
-        dec_vec, s_dec_vec, ctx_dec = self._decider_h31(messages)
+        if dec_vec is not None:
+            s_dec_vec = 0.0
+            ctx_dec: dict[str, Any] = {"single_pass": True}
+        else:
+            dec_vec, s_dec_vec, ctx_dec = self._decider_h31(messages)
 
         t_p0 = time.monotonic()
         text_slot = f"<tool_call>\n<function={chosen}>\n" if is_tool else "ANSWER_DIRECTLY_WITHOUT_TOOLS\n"
@@ -397,6 +476,7 @@ class PreCogKVRuntime:
                 id=ident, op="generate", prompt=prompt_inj, patch="none",
                 tail=min(len(full_ids) - 1, 32), replay=1, n_predict=max_tokens, sampling=prep,
                 prefix_cache=(prefix_at > 0), prefix_at=prefix_at, reuse_ctx=True, n_ctx=self.n_ctx_pinned,
+                speculative=self.use_speculative,
                 insert=dict(
                     begin=L_pre, count=self.k_slots, row0=L_pre, file_rows=self.k_slots,
                     patch="raw", inline_b64=kv_b64, packed_dtype="f16",
@@ -437,6 +517,7 @@ class PreCogKVRuntime:
             prefix_cache=o.get("prefix_cache"),
             ctx_cache_main=o.get("ctx_cache"),
             ctx_cache_dec=ctx_dec,
+            speculative=o.get("speculative"),
         )
 
     def complete_turn(
@@ -459,37 +540,41 @@ class PreCogKVRuntime:
             if is_struct:
                 m_res = self.run_mapper(messages, tools, t_txt, user_goal, max_tokens=max_tokens, prefix_at=prefix_at)
                 if m_res is not None:
-                    m_res["decider"] = d
+                    m_res["decider"] = {k: v for k, v in d.items() if k != "h31"}
                     m_res["format_gate"] = {"structured": True, "reason": gate_reason, "tokens": t_cnt}
                     return m_res
 
-        # 2. Reasoning-aware policy ("knowing when to doubt"):
+        # 2. Reasoning-aware policy ("knowing when to doubt") + P2 URL-presence guard:
         #    When Decider is uncertain OR explicitly flags medium/high reasoning (or low reasoning on pure
-        #    non-tool math/logic prompts), Decider steps back and Main pauses to study with calibrated thinking!
-        if self.respect_reasoning and (
+        #    non-tool math/logic prompts), OR when the user explicitly provided a URL while a fetch tool exists
+        #    and Decider suggested no_tool -> Decider steps back and Main pauses to study with calibrated thinking!
+        url_guarded = _needs_url_fetch_guard(messages, tools, chosen)
+        if url_guarded or (self.respect_reasoning and (
             not d["confident"]
             or d["reasoning"] in ("medium", "high")
             or (d["reasoning"] == "low" and chosen == "no_tool")
-        ):
-            budget = REASONING_BUDGETS.get(d["reasoning"], 256) if d["confident"] else -1
+        )):
+            budget = 128 if url_guarded else (REASONING_BUDGETS.get(d["reasoning"], 256) if d["confident"] else -1)
             out, s_main = self.ep.chat_completions(
                 messages=messages, tools=tools, enable_thinking=True,
                 reasoning_budget=budget, max_tokens=max_tokens,
             )
             msg = out["choices"][0]["message"]
+            d_clean = {k: v for k, v in d.items() if k != "h31"}
             return dict(
                 path="reasoning_aware_main",
+                url_guard_triggered=url_guarded,
                 calls=msg.get("tool_calls") or [],
                 content=(msg.get("content") or "").strip(),
                 reasoning_content=msg.get("reasoning_content") or "",
-                decider=d,
+                decider=d_clean,
                 seconds_main=s_main,
             )
 
         # 3. Confident fast path -> Steering Projector (16 virtual QSA KV slots, zero text, zero disk I/O, think=0!)
         p_res = self.run_projector(
             messages, tools, chosen, d["confidence"], d["margin"],
-            max_tokens=max_tokens, prefix_at=prefix_at,
+            max_tokens=max_tokens, prefix_at=prefix_at, dec_vec=d.get("h31"),
         )
-        p_res["decider"] = d
+        p_res["decider"] = {k: v for k, v in d.items() if k != "h31"}
         return p_res

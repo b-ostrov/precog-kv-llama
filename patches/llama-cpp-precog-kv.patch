@@ -11,7 +11,7 @@ index 18e3413b..272591d2 100644
  private:
      // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f42369ad..f5afad15 100644
+index f42369ad..52250d44 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -29,6 +29,9 @@
@@ -24,7 +24,36 @@ index f42369ad..f5afad15 100644
  
  // fix problem with std::min and std::max
  #if defined(_WIN32)
-@@ -2807,6 +2810,19 @@ private:
+@@ -1329,7 +1332,13 @@ private:
+             params_base.load_progress_callback_user_data = &load_progress_text;
+         }
+ 
+-        llama_init = common_init_from_params(params_base);
++    if (params_base.cb_eval == nullptr && !params_base.model.path.empty() &&
++        common_get_decision_type(params_base.model.path) == COMMON_DECISION_TYPE_PPLX) {
++        params_base.cb_eval = swat_experiment::decision_h31_cb;
++        params_base.cb_eval_user_data = &swat_experiment::decision_h31_state();
++    }
++
++    llama_init = common_init_from_params(params_base);
+ 
+         model_tgt = llama_init->model();
+         ctx_tgt   = llama_init->context();
+@@ -2616,6 +2625,13 @@ private:
+             }
+         }
+ 
++        if (decision.return_h31) {
++            auto & dh = swat_experiment::decision_h31_state();
++            if (!dh.vec.empty()) {
++                res->h31 = std::move(dh.vec);
++            }
++        }
++
+         SLT_DBG(slot, "%s", "sending decision result\n");
+ 
+         queue_results.send(std::move(res));
+@@ -2807,6 +2823,19 @@ private:
          }
  
          switch (task.type) {
@@ -32,7 +61,7 @@ index f42369ad..f5afad15 100644
 +                try {
 +                    auto result = std::make_unique<server_task_result_slots>();
 +                    result->id = task.id;
-+                    result->slots_data = swat_experiment::run(model_tgt, params_base, task.swat_request);
++                    result->slots_data = swat_experiment::run(model_tgt, model_dft, params_base, task.swat_request);
 +                    queue_results.send(std::move(result));
 +                } catch (const std::exception & e) {
 +                    auto result = std::make_unique<server_task_result_error>();
@@ -44,7 +73,35 @@ index f42369ad..f5afad15 100644
              case SERVER_TASK_TYPE_COMPLETION:
              case SERVER_TASK_TYPE_INFILL:
              case SERVER_TASK_TYPE_EMBEDDING:
-@@ -6157,6 +6173,29 @@ void server_routes::init_routes() {
+@@ -4870,6 +4899,19 @@ private:
+             has_output |= batch.tokens[i].output;
+         }
+ 
++        // PreCogKV P1: arm single-pass l_out-31 capture only when a decision task in this batch requested it
++        auto & dh_cap = swat_experiment::decision_h31_state();
++        dh_cap.active = false;
++        dh_cap.vec.clear();
++        for (const auto & slot : slots) {
++            if (slot.is_processing() && slot.task && slot.task->type == SERVER_TASK_TYPE_DECISION &&
++                slot.task->decision.return_h31 && slot.i_batch >= off && slot.i_batch < off + batch.view.size()) {
++                dh_cap.active = true;
++                dh_cap.row = slot.task->decision.h31_pos;
++                break;
++            }
++        }
++
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+@@ -4880,6 +4922,7 @@ private:
+                 llama_synchronize(ctx_tgt);
+             }
+         });
++        dh_cap.active = false;
+         g_spec_prof.t_target += ggml_time_us() - t_tgt0;
+ 
+         if (ret != 0) {
+@@ -6157,6 +6200,29 @@ void server_routes::init_routes() {
  
      this->post_chat_completions = [this](const server_http_req & req) {
          auto res = create_response();
@@ -74,7 +131,7 @@ index f42369ad..f5afad15 100644
          std::vector<raw_buffer> files;
          json body = json::parse(req.body);
          json body_parsed = oaicompat_chat_params_parse(
-@@ -6452,6 +6491,36 @@ void server_routes::init_routes() {
+@@ -6452,6 +6518,36 @@ void server_routes::init_routes() {
          return res;
      };
  
@@ -111,10 +168,12 @@ index f42369ad..f5afad15 100644
      this->post_systemone = [this](const server_http_req & req) {
          auto res = create_response();
          const auto & decision = ctx_server.decision;
-@@ -6462,6 +6531,16 @@ void server_routes::init_routes() {
+@@ -6462,6 +6558,18 @@ void server_routes::init_routes() {
  
          const json body = json::parse(req.body);
          const auto questions = decision.parse_questions(body);
++        const bool return_h31 = body.value("return_h31", false);
++        const std::string h31_mode = body.value("h31_mode", std::string("state_end"));
 +        const bool binary_choice = req.get_param("binary", "0") == "1";
 +        const bool binary_compact = req.get_param("binary", "0") == "2";
 +        if (binary_choice && (questions.size() != 1 || questions[0].type != SERVER_DECISION_QUESTION_CHOICE)) {
@@ -128,7 +187,20 @@ index f42369ad..f5afad15 100644
  
          std::vector<raw_buffer> files;
          const json state = decision.parse_state(body, files);
-@@ -6505,6 +6584,11 @@ void server_routes::init_routes() {
+@@ -6478,6 +6586,12 @@ void server_routes::init_routes() {
+                 server_task task = server_task(SERVER_TASK_TYPE_DECISION);
+                 task.id = rd.get_new_id();
+                 decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
++                if (return_h31) {
++                    task.decision.return_h31 = true;
++                    if (h31_mode == "last") {
++                        task.decision.h31_pos = -1;
++                    }
++                }
+                 tasks.push_back(std::move(task));
+             } else {
+                 for (const auto & question : questions) {
+@@ -6505,6 +6619,11 @@ void server_routes::init_routes() {
          }
  
          json answers = json::object();
@@ -140,7 +212,7 @@ index f42369ad..f5afad15 100644
          int32_t n_tokens = 0;
          size_t i_result = 0;
          size_t i_score  = 0;
-@@ -6524,9 +6608,27 @@ void server_routes::init_routes() {
+@@ -6524,20 +6643,72 @@ void server_routes::init_routes() {
                  scores.push_back(result->scores);
                  n_tokens += result->n_tokens;
              }
@@ -158,6 +230,7 @@ index f42369ad..f5afad15 100644
              answers[question.id] = decision.format_answer(question, scores);
          }
  
+-        res->ok(json{
 +        if (binary_compact) {
 +            res->content_type = "application/octet-stream";
 +            res->status = 200;
@@ -165,10 +238,24 @@ index f42369ad..f5afad15 100644
 +            return res;
 +        }
 +
-         res->ok(json{
++        json out = {
              {"model",   meta->model_name},
              {"answers", answers},
-@@ -6538,6 +6640,31 @@ void server_routes::init_routes() {
+             {"usage",   {
+                 {"input_tokens",  n_tokens},
+                 {"output_tokens", 0},
+             }},
+-        });
++        };
++        if (return_h31 && decision.is_joint() && !all_results.results.empty()) {
++            auto * r0 = dynamic_cast<server_task_result_decision *>(all_results.results[0].get());
++            if (r0 && !r0->h31.empty()) {
++                out["h31_b64"] = swat_experiment::b64_encode(
++                    reinterpret_cast<const uint8_t *>(r0->h31.data()),
++                    r0->h31.size() * sizeof(float));
++            }
++        }
++        res->ok(out);
          return res;
      };
  
@@ -213,8 +300,113 @@ index 7fe00353..23c1fbec 100644
      server_http_context::handler_t get_lora_adapters;
      server_http_context::handler_t post_lora_adapters;
  
+diff --git a/tools/server/server-decision.cpp b/tools/server/server-decision.cpp
+index 79db40a3..178b8499 100644
+--- a/tools/server/server-decision.cpp
++++ b/tools/server/server-decision.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstring>
+ #include <regex>
+ #include <stdexcept>
+ 
+@@ -779,6 +780,9 @@ void server_decision_context::fill_task_pplx(
+     };
+ 
+     std::string body = "State:\n" + text(state);
++    const std::string state_prefix = std::string("<|im_start|>system\n") + PPLX_SYSTEM_PROMPT + "<|im_end|>\n<|im_start|>user\n" + body;
++    const llama_tokens state_tokens = common_tokenize(vocab, state_prefix, false, true);
++    task.decision.h31_pos = state_tokens.empty() ? -1 : (int32_t) state_tokens.size() - 1;
+     for (size_t qi = 0; qi < questions.size(); qi++) {
+         const auto & question = questions[qi];
+         const json instructions = question.instructions.is_null() ? json(PPLX_DEFAULT_INSTRUCTIONS) : question.instructions;
+@@ -869,7 +873,7 @@ static double decision_confidence_score(const std::vector<double> & probs) {
+     return std::max(0.0, 1.0 - dist / dist_uniform);
+ }
+ 
+-json server_decision_context::format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores) const {
++std::vector<double> server_decision_context::get_probabilities(const server_decision_question & question, const std::vector<std::vector<float>> & scores) const {
+     const size_t n = n_outputs(question);
+     if (scores.size() != n_variants(question)) {
+         throw std::runtime_error("decision result does not match the number of variants");
+@@ -900,6 +904,73 @@ json server_decision_context::format_answer(const server_decision_question & que
+         }
+     }
+ 
++    return probs;
++}
++
++uint8_t server_decision_context::select_choice_index(const server_decision_question & question, const std::vector<std::vector<float>> & scores, double min_probability) const {
++    if (question.type != SERVER_DECISION_QUESTION_CHOICE || question.options.empty() || question.options.size() > 255 || !std::isfinite(min_probability) || min_probability < 0.0 || min_probability > 1.0) {
++        throw std::invalid_argument("invalid binary choice request");
++    }
++    const auto probs = get_probabilities(question, scores);
++    const size_t best = std::max_element(probs.begin(), probs.end()) - probs.begin();
++    return probs[best] >= min_probability ? (uint8_t) best : 255;
++}
++
++uint8_t server_decision_context::input_choice_index(const server_decision_question & question, const json & input_question, uint8_t model_index) const {
++    if (model_index == 255) {
++        return 255;
++    }
++    const std::string & selected = question.options.at(model_index).key;
++    uint8_t index = 0;
++    for (const auto & [key, value] : input_question.at("criteria").items()) {
++        (void) value;
++        if (key == selected) {
++            return index;
++        }
++        index++;
++    }
++    throw std::runtime_error("decision choice is missing from input criteria");
++}
++
++void server_decision_context::append_compact_answer(std::string & out, const server_decision_question & question, const json & input_question, const std::vector<std::vector<float>> & scores) const {
++    static_assert(sizeof(double) == sizeof(uint64_t), "compact decisions require 64-bit doubles");
++    const auto probs = get_probabilities(question, scores);
++    double value = 0.0;
++    if (question.type == SERVER_DECISION_QUESTION_CHOICE) {
++        const size_t best = std::max_element(probs.begin(), probs.end()) - probs.begin();
++        out.push_back(1);
++        out.push_back(static_cast<char>(input_choice_index(question, input_question, static_cast<uint8_t>(best))));
++        value = probs[best];
++    } else if (question.type == SERVER_DECISION_QUESTION_NOUL) {
++        out.push_back(2);
++        if (type == COMMON_DECISION_TYPE_LEV) {
++            for (size_t i = 0; i < probs.size(); i++) {
++                value += probs[i] * i / (probs.size() - 1);
++            }
++        } else {
++            for (size_t i = 0; i < probs.size(); i++) {
++                if (question.options[i].key == "true") {
++                    value = probs[i];
++                    break;
++                }
++            }
++        }
++    } else {
++        out.push_back(3);
++        for (size_t i = 0; i < probs.size(); i++) {
++            value += i * probs[i];
++        }
++    }
++    uint64_t bits;
++    std::memcpy(&bits, &value, sizeof(bits));
++    for (int i = 0; i < 8; i++) {
++        out.push_back(static_cast<char>(bits >> (i * 8)));
++    }
++}
++
++json server_decision_context::format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores) const {
++    const size_t n = n_outputs(question);
++    const auto probs = get_probabilities(question, scores);
+     json answer = json{{"type", decision_question_type_name(question.type)}};
+ 
+     if (question.type == SERVER_DECISION_QUESTION_NOUL) {
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
-index 0a106a6d..26066d86 100644
+index 0a106a6d..8c1151d9 100644
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
 @@ -17,6 +17,7 @@ enum server_task_type {
@@ -233,6 +425,24 @@ index 0a106a6d..26066d86 100644
  
      // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
      struct slot_action {
+@@ -188,6 +190,9 @@ struct server_task {
+         int32_t                  column = 0;
+         // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
+         int32_t                  pointer = -1;
++        // PreCogKV P1: optional single-pass capture of l_out-31 during /v1/decisions
++        bool                     return_h31 = false;
++        int32_t                  h31_pos = -1;
+ 
+         // first prompt position that is read, -1 if none
+         int32_t pos_first() const {
+@@ -516,6 +521,7 @@ struct server_task_result_rerank : server_task_result {
+ 
+ struct server_task_result_decision : server_task_result {
+     std::vector<float> scores; // one raw model output per option
++    std::vector<float> h31;    // optional single-pass l_out-31 hidden state (PreCogKV P1)
+ 
+     int32_t n_tokens;
+ 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
 index d6a96842..4a46dd9c 100644
 --- a/tools/server/server.cpp
@@ -256,12 +466,13 @@ index d6a96842..4a46dd9c 100644
      ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
      ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
      ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
+
 diff --git a/tools/server/server-swat.h b/tools/server/server-swat.h
 new file mode 100644
-index 000000000..111111111
+index 00000000..7b0d6a96
 --- /dev/null
 +++ b/tools/server/server-swat.h
-@@ -0,0 +1,1328 @@
+@@ -0,0 +1,1609 @@
 +#pragma once
 +
 +#include "../../src/llama-context.h"
@@ -934,9 +1145,30 @@ index 000000000..111111111
 +    return stats;
 +}
 +
-+// Persistent SWAT context cache (Transport v2): reuses llama_context across requests with identical
-+// (model, n_ctx, n_batch, n_outputs_max, has_hook), calling llama_memory_clear(mem, true) instead of
-+// reallocating GPU/RDMA buffers on every call (~200-400 ms saved per step).
++// PreCogKV P1: zero-overhead single-pass capture of Decider l_out-31 during /v1/decisions.
++// When inactive (all standard requests), ask returns false so ggml skips the callback completely.
++struct decision_h31_capture {
++    bool active = false;
++    int32_t row = -1; // >= 0: exact row (end of State); < 0: last row of prompt
++    std::vector<float> vec;
++};
++static decision_h31_capture & decision_h31_state() { static decision_h31_capture s; return s; }
++static bool decision_h31_cb(ggml_tensor * t, bool ask, void * data) {
++    auto & s = *static_cast<decision_h31_capture *>(data);
++    if (!s.active) return ask ? false : true;
++    if (std::strcmp(t->name, "l_out-31") != 0) return ask ? false : true;
++    if (ask) return true;
++    if (t->type == GGML_TYPE_F32 && t->ne[0] == 2560 && ggml_is_contiguous(t) && t->ne[1] > 0) {
++        const int64_t r = (s.row >= 0 && s.row < t->ne[1]) ? s.row : (t->ne[1] - 1);
++        s.vec.resize(2560);
++        ggml_backend_tensor_get(t, s.vec.data(), size_t(r) * t->nb[1], s.vec.size() * sizeof(float));
++    }
++    return true;
++}
++
++// Persistent SWAT context cache (Transport v2 + P0 MTP): reuses llama_context (+ optional MTP ctx_dft)
++// across requests with identical geometry, calling llama_memory_clear(mem, true) instead of reallocating
++// GPU/RDMA buffers on every call (~200-400 ms saved per step).
 +struct swat_eval_hook {
 +    ggml_backend_sched_eval_callback fn = nullptr;
 +    void * ud = nullptr;
@@ -948,12 +1180,17 @@ index 000000000..111111111
 +struct swat_ctx_pool {
 +    std::mutex m;
 +    const llama_model * model = nullptr;
-+    uint32_t n_ctx = 0, n_batch = 0, n_outputs_max = 0;
++    const llama_model * model_dft = nullptr;
++    uint32_t n_ctx = 0, n_batch = 0, n_outputs_max = 0, n_rs_seq = 0;
 +    bool has_hook = false;
 +    std::unique_ptr<swat_eval_hook> hook;
 +    llama_context * ctx = nullptr;
++    llama_context * ctx_dft = nullptr;
 +    uint64_t hits = 0, misses = 0;
-+    ~swat_ctx_pool() { if (ctx) { llama_free(ctx); ctx = nullptr; } }
++    ~swat_ctx_pool() {
++        if (ctx_dft) { llama_free(ctx_dft); ctx_dft = nullptr; }
++        if (ctx) { llama_free(ctx); ctx = nullptr; }
++    }
 +};
 +static swat_ctx_pool & ctx_pool() { static swat_ctx_pool p; return p; }
 +
@@ -975,7 +1212,7 @@ index 000000000..111111111
 +static prefix_cache_entry & exact_prefix_cache() { static prefix_cache_entry c; return c; }
 +static prefix_cache_entry & rolling_insert_cache() { static prefix_cache_entry c; return c; }
 +
-+static json run(llama_model * model, const common_params & params, const json & request) {
++static json run(llama_model * model, llama_model * model_dft, const common_params & params, const json & request) {
 +    const auto root = root_dir();
 +    if (root.empty()) throw std::runtime_error("SWAT experiment is disabled");
 +    const auto id = request.at("id").get<std::string>();
@@ -1061,6 +1298,8 @@ index 000000000..111111111
 +        std::filesystem::create_directories(attention.dir);
 +    }
 +    auto cp = common_context_params_to_llama(params);
++    cp.cb_eval = nullptr;
++    cp.cb_eval_user_data = nullptr;
 +    cp.n_ctx = std::max(512, n + std::max(ngen, int(score_tokens.size())) + 32);
 +    // 2026-11-20 optional context size floor: requests that share a cached prefix (prefix_at) must use the same n_ctx
 +    if (request.contains("n_ctx")) {
@@ -1077,6 +1316,18 @@ index 000000000..111111111
 +    }
 +    cp.n_batch = cp.n_ubatch = op == "features" ? cp.n_ctx : std::min<uint32_t>(2048, cp.n_ctx);
 +    cp.n_seq_max = 1;
++    // PreCogKV P0: MTP speculative drafting inside /internal/swat when a draft MTP model is loaded
++    const bool spec_mtp_cfg = std::find(params.speculative.types.begin(), params.speculative.types.end(),
++                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
++    llama_model * dft_model = model_dft ? model_dft : (spec_mtp_cfg && llama_model_n_layer_nextn(model) > 0 ? model : nullptr);
++    const bool use_spec = (op == "generate" && !score && !prefill_only && !dump_attention &&
++                           dft_model != nullptr && request.value("speculative", true));
++    const int spec_n_max = std::clamp(request.value("speculative_n_max", 4), 1, 8);
++    if (use_spec) {
++        cp.n_outputs_max = std::max<uint32_t>(cp.n_outputs_max, uint32_t(spec_n_max + 2));
++        cp.n_outputs_max_per_seq = std::max<uint32_t>(cp.n_outputs_max_per_seq, uint32_t(spec_n_max + 2));
++        cp.n_rs_seq = std::max<uint32_t>(cp.n_rs_seq, uint32_t(spec_n_max));
++    }
 +    if (score && request.value("score_batched", false)) {
 +        // one decode emits logits for every teacher-forced position
 +        cp.n_outputs_max = std::max<uint32_t>(cp.n_outputs_max, uint32_t(score_tokens.size()));
@@ -1108,15 +1359,37 @@ index 000000000..111111111
 +    const bool want_hook = (want_cb != nullptr);
 +    const auto t_ctx0 = std::chrono::steady_clock::now();
 +    bool ctx_hit = false;
++    auto make_dft_ctx = [&](llama_context * tgt_ctx) -> llama_context * {
++        if (!use_spec || !dft_model) return nullptr;
++        common_params params_dft = common_base_params_to_speculative(params);
++        auto cparams_dft = common_context_params_to_llama(params_dft);
++        cparams_dft.cb_eval = nullptr;
++        cparams_dft.cb_eval_user_data = nullptr;
++        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++        cparams_dft.n_ctx = cp.n_ctx;
++        cparams_dft.n_batch = std::min<uint32_t>(512, cp.n_ctx);
++        cparams_dft.n_ubatch = cparams_dft.n_batch;
++        cparams_dft.n_seq_max = 1;
++        cparams_dft.n_rs_seq = 0;
++        cparams_dft.ctx_other = tgt_ctx;
++        cparams_dft.kv_unified = false;
++        llama_context * d = llama_init_from_model(dft_model, cparams_dft);
++        if (d) llama_set_embeddings_nextn(d, true, /*masked*/ true);
++        return d;
++    };
 +    struct ctx_lease {
 +        llama_context * ptr = nullptr;
++        llama_context * dft = nullptr;
 +        bool owned = false;
 +        swat_eval_hook * hook = nullptr;
 +        llama_context * get() const { return ptr; }
 +        explicit operator bool() const { return ptr != nullptr; }
 +        ~ctx_lease() {
 +            if (hook) { hook->fn = nullptr; hook->ud = nullptr; }
-+            if (owned && ptr) llama_free(ptr);
++            if (owned) {
++                if (dft) llama_free(dft);
++                if (ptr) llama_free(ptr);
++            }
 +        }
 +    };
 +    auto & pool = ctx_pool();
@@ -1124,12 +1397,17 @@ index 000000000..111111111
 +    ctx_lease ctx;
 +    if (reuse_ctx) {
 +        pool_lock.lock();
-+        if (pool.ctx && pool.model == model && pool.n_ctx == cp.n_ctx && pool.n_batch == cp.n_batch &&
-+            pool.n_outputs_max == cp.n_outputs_max && pool.has_hook == want_hook) {
++        const bool pool_match = pool.ctx && pool.model == model && pool.n_ctx == cp.n_ctx &&
++            pool.n_batch == cp.n_batch && pool.n_outputs_max >= cp.n_outputs_max &&
++            pool.n_rs_seq >= cp.n_rs_seq && pool.has_hook == want_hook &&
++            (!use_spec || (pool.ctx_dft != nullptr && pool.model_dft == dft_model));
++        if (pool_match) {
 +            ctx_hit = true;
 +            ++pool.hits;
 +            llama_memory_clear(pool.ctx->get_memory(), true);
++            if (pool.ctx_dft) llama_memory_clear(llama_get_memory(pool.ctx_dft), true);
 +        } else {
++            if (pool.ctx_dft) { llama_free(pool.ctx_dft); pool.ctx_dft = nullptr; }
 +            if (pool.ctx) { llama_free(pool.ctx); pool.ctx = nullptr; }
 +            pool.hook = want_hook ? std::make_unique<swat_eval_hook>() : nullptr;
 +            if (want_hook) {
@@ -1138,8 +1416,11 @@ index 000000000..111111111
 +            }
 +            pool.ctx = llama_init_from_model(model, cp);
 +            if (!pool.ctx) throw std::runtime_error("SWAT context init failed");
-+            pool.model = model; pool.n_ctx = cp.n_ctx; pool.n_batch = cp.n_batch;
-+            pool.n_outputs_max = cp.n_outputs_max; pool.has_hook = want_hook;
++            pool.ctx_dft = make_dft_ctx(pool.ctx);
++            pool.model = model; pool.model_dft = pool.ctx_dft ? dft_model : nullptr;
++            pool.n_ctx = cp.n_ctx; pool.n_batch = cp.n_batch;
++            pool.n_outputs_max = cp.n_outputs_max; pool.n_rs_seq = cp.n_rs_seq;
++            pool.has_hook = want_hook;
 +            ++pool.misses;
 +        }
 +        if (want_hook && pool.hook) {
@@ -1147,6 +1428,7 @@ index 000000000..111111111
 +            pool.hook->ud = want_ud;
 +        }
 +        ctx.ptr = pool.ctx;
++        ctx.dft = use_spec ? pool.ctx_dft : nullptr;
 +        ctx.owned = false;
 +        ctx.hook = pool.hook.get();
 +    } else {
@@ -1155,11 +1437,20 @@ index 000000000..111111111
 +        ctx.ptr = llama_init_from_model(model, cp);
 +        ctx.owned = true;
 +        if (!ctx) throw std::runtime_error("SWAT context init failed");
++        ctx.dft = make_dft_ctx(ctx.ptr);
 +    }
++    const bool spec_active = use_spec && (ctx.dft != nullptr);
++    const int dft_n_embd = spec_active ? llama_model_n_embd_out(dft_model) : 0;
++    const uint32_t dft_n_batch = spec_active ? std::min<uint32_t>(512, cp.n_ctx) : 0;
++    bool capture_suffix_for_dft = false;
++    bool seed_dft_only = false;
++    std::vector<float> suffix_pending_h;
++    if (op == "generate") llama_set_embeddings_nextn(ctx.get(), false, true);
 +    const double s_ctx_init = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ctx0).count();
 +    auto decode = [&](int start, int count, bool logits) {
 +        for (int off = 0; off < count; off += cp.n_batch) {
 +            const int chunk = std::min<int>(cp.n_batch, count - off);
++            const bool is_last_chunk = (off + chunk == count);
 +            auto b = llama_batch_init(chunk, 0, 1);
 +            for (int i = 0; i < chunk; ++i) {
 +                b.token[i] = tokens[start + off + i]; b.pos[i] = start + off + i;
@@ -1170,6 +1461,27 @@ index 000000000..111111111
 +            int rc = llama_decode(ctx.get(), b);
 +            llama_batch_free(b);
 +            if (rc) throw std::runtime_error("SWAT decode failed");
++            if ((capture_suffix_for_dft || seed_dft_only) && spec_active && is_last_chunk) {
++                const float * h_last = llama_get_embeddings_nextn_ith(ctx.get(), chunk - 1);
++                if (h_last) {
++                    if (capture_suffix_for_dft && logits) {
++                        suffix_pending_h.assign(h_last, h_last + dft_n_embd);
++                    }
++                    if (chunk > 1) {
++                        const int k0 = std::max(1, chunk - int(dft_n_batch));
++                        common_batch bd(ctx.dft);
++                        for (int k = k0; k < chunk; ++k) {
++                            const float * hk = llama_get_embeddings_nextn_ith(ctx.get(), k - 1);
++                            if (!hk) continue;
++                            const int32_t idx = bd.add(tokens[start + off + k], start + off + k, 0, false);
++                            bd.set_embd(idx, { hk, 1, (size_t) dft_n_embd });
++                        }
++                        if (bd.size() > 0) {
++                            llama_process(ctx.dft, LLAMA_PROCESS_TYPE_DECODE, bd.get());
++                        }
++                    }
++                }
++            }
 +        }
 +    };
 +    json result = {
@@ -1241,6 +1553,21 @@ index 000000000..111111111
 +        // restores the longest matching prefix in ~15ms instead of re-prefilling from token 0 on every SwaT turn.
 +        const int ins_prefix_at = request.value("prefix_at", 0);
 +        const bool ins_use_pc = request.value("prefix_cache", false) || ins_prefix_at > 0;
++        auto decode_delta_seeded = [&](int start, int count) {
++            if (count <= 0) return;
++            if (spec_active && ic <= 64 && count > 1) {
++                // Seed MTP draft KV with the user-turn delta tokens before short Projector slot injection (~1 ms on MTL0)
++                const int seed_n = std::min<int>(count, int(dft_n_batch));
++                if (count > seed_n) decode(start, count - seed_n, false);
++                llama_set_embeddings_nextn(ctx.get(), true, /*masked*/ false);
++                seed_dft_only = true;
++                decode(start + count - seed_n, seed_n, false);
++                seed_dft_only = false;
++                llama_set_embeddings_nextn(ctx.get(), false, true);
++            } else {
++                decode(start, count, false);
++            }
++        };
 +        if (ins_use_pc && ib >= int(cp.n_batch)) {
 +            auto & pinned = prefix_cache();
 +            auto & rolling = rolling_insert_cache();
@@ -1260,14 +1587,14 @@ index 000000000..111111111
 +                ++rolling.hits;
 +                cached_n = int(rolling.tokens.size());
 +                slot_used = "rolling";
-+                if (ib > cached_n) decode(cached_n, ib - cached_n, false);
++                decode_delta_seeded(cached_n, ib - cached_n);
 +            } else if (hit_pinned) {
 +                if (llama_state_seq_set_data(ctx.get(), pinned.state.data(), pinned.state.size(), 0) != pinned.state.size())
 +                    throw std::runtime_error("SWAT insert pinned cache restore failed");
 +                ++pinned.hits;
 +                cached_n = int(pinned.tokens.size());
 +                slot_used = "pinned";
-+                if (ib > cached_n) decode(cached_n, ib - cached_n, false);
++                decode_delta_seeded(cached_n, ib - cached_n);
 +            } else {
 +                const int pin = (ins_prefix_at > 0 && ins_prefix_at <= ib) ? ins_prefix_at : (ib / int(cp.n_batch)) * int(cp.n_batch);
 +                decode(0, pin, false);
@@ -1281,7 +1608,7 @@ index 000000000..111111111
 +                pinned.state = std::move(state);
 +                ++pinned.misses;
 +                cached_n = pin;
-+                if (ib > pin) decode(pin, ib - pin, false);
++                decode_delta_seeded(pin, ib - pin);
 +            }
 +            // Update rolling session cache at `ib` (before virtual/mapped insertion) so subsequent turns
 +            // of the same conversation restore all prior turns in ~15ms with zero virtual-slot leakage.
@@ -1305,7 +1632,7 @@ index 000000000..111111111
 +                {"rolling_hits", rolling.hits},
 +            };
 +        } else {
-+            decode(0, ib, false);
++            decode_delta_seeded(0, ib);
 +        }
 +        llama_synchronize(ctx.get());
 +        const double s_prefix = seconds_since(t); t = std::chrono::steady_clock::now();
@@ -1358,7 +1685,14 @@ index 000000000..111111111
 +            decode(n - cap, cap, true);
 +            attention.active = false;
 +            result["attention_capture_tokens"] = cap;
-+        } else decode(ib + ic, suffix_n, true);
++        } else {
++            if (spec_active) {
++                llama_set_embeddings_nextn(ctx.get(), true, /*masked*/ false);
++                capture_suffix_for_dft = true;
++            }
++            decode(ib + ic, suffix_n, true);
++            capture_suffix_for_dft = false;
++        }
 +        result["insert_timing"] = {{"prefix_seconds", s_prefix}, {"insert_seconds", s_insert}, {"suffix_seconds", seconds_since(t)},
 +                                   {"skipped_tokens", ic}};
 +    } else {
@@ -1443,7 +1777,12 @@ index 000000000..111111111
 +    if (patch_recurrent) result["recurrent_write"] = recurrent_rows(ctx.get(), dir, patch, false);
 +    attention.doc_active = false;
 +    attention.active = dump_attention;
++    if (spec_active) {
++        llama_set_embeddings_nextn(ctx.get(), true, /*masked*/ false);
++        capture_suffix_for_dft = true;
++    }
 +    decode(n - replay, replay, true);
++    capture_suffix_for_dft = false;
 +    attention.active = false;
 +    }
 +    result["prefill_seconds"] = seconds_since(t_prefill0);
@@ -1571,22 +1910,175 @@ index 000000000..111111111
 +        for (auto token : tokens) common_sampler_accept(sampler.get(), token, false);
 +    }
 +    const auto t_gen0 = std::chrono::steady_clock::now();
-+    for (int i = 0; i < ngen; ++i) {
-+        const float * logits = llama_get_logits_ith(ctx.get(), -1);
-+        llama_token token = sampler ? common_sampler_sample(sampler.get(), ctx.get(), -1)
-+            : std::max_element(logits, logits + llama_vocab_n_tokens(vocab)) - logits;
-+        if (llama_vocab_is_eog(vocab, token)) { result["finish_reason"] = "stop"; break; }
-+        if (sampler) common_sampler_accept(sampler.get(), token, true);
-+        generated.push_back(token);
-+        output += common_token_to_piece(vocab, token, true);
-+        tokens.push_back(token);
-+        decode(n + i, 1, true);
++    if (spec_active && !suffix_pending_h.empty()) {
++        // PreCogKV P0: MTP speculative drafting on ctx.dft (MTL0) + batched verification on ctx (RDMA/MTL0)
++        // with exact n_rs_seq recurrent rollback -> 100% bit-exact greedy/grammar output at ~2x+ speed!
++        const int n_rs = int(llama_n_rs_seq(ctx.get()));
++        const int K_max = n_rs > 0 ? std::min<int>(spec_n_max, n_rs) : spec_n_max;
++        int n_drafted_total = 0, n_accepted_total = 0, n_verify_steps = 0;
++
++        auto sample_tgt = [&](int idx) -> llama_token {
++            if (sampler) return common_sampler_sample(sampler.get(), ctx.get(), idx);
++            const float * logits = llama_get_logits_ith(ctx.get(), idx);
++            return llama_token(std::max_element(logits, logits + n_vocab) - logits);
++        };
++
++        llama_token t_cur = sample_tgt(-1);
++        if (llama_vocab_is_eog(vocab, t_cur)) {
++            result["finish_reason"] = "stop";
++        } else {
++            if (sampler) common_sampler_accept(sampler.get(), t_cur, true);
++            generated.push_back(t_cur);
++            output += common_token_to_piece(vocab, t_cur, true);
++            tokens.push_back(t_cur);
++
++            int cur_pos = n;
++            std::vector<float> pending_h = std::move(suffix_pending_h);
++            auto * mem_tgt = llama_get_memory(ctx.get());
++            auto * mem_dft = llama_get_memory(ctx.dft);
++            std::vector<llama_token> draft_toks;
++            std::vector<llama_token> accepted;
++            std::vector<float> h_verify;
++            common_batch b_dft(ctx.dft);
++
++            while (int(generated.size()) < ngen) {
++                const int rem = ngen - int(generated.size());
++                const int K = std::min<int>(K_max, std::min<int>(rem, int(cp.n_ctx) - cur_pos - 2));
++
++                // 1. Draft up to K tokens on local MTP head (ctx.dft)
++                draft_toks.clear();
++                if (K > 0) {
++                    llama_token d_in = t_cur;
++                    std::vector<float> d_h = pending_h;
++                    for (int s = 0; s < K; ++s) {
++                        b_dft.clear();
++                        const int32_t idx = b_dft.add(d_in, cur_pos + s, 0, true);
++                        b_dft.set_embd(idx, { d_h.data(), 1, (size_t) dft_n_embd });
++                        if (llama_process(ctx.dft, LLAMA_PROCESS_TYPE_DECODE, b_dft.get()) != 0) break;
++                        const float * dlogits = llama_get_logits_ith(ctx.dft, idx);
++                        if (!dlogits) break;
++                        const llama_token d_next = llama_token(std::max_element(dlogits, dlogits + n_vocab) - dlogits);
++                        draft_toks.push_back(d_next);
++                        if (llama_vocab_is_eog(vocab, d_next)) break;
++                        if (s + 1 < K) {
++                            const float * hn = llama_get_embeddings_nextn_ith(ctx.dft, idx);
++                            if (!hn) break;
++                            d_h.assign(hn, hn + dft_n_embd);
++                            d_in = d_next;
++                        }
++                    }
++                    n_drafted_total += int(draft_toks.size());
++                }
++
++                // 2. Verify [t_cur, d_0, ..., d_{D-1}] in ONE target batch
++                const int D = int(draft_toks.size());
++                const int M = 1 + D;
++                auto b = llama_batch_init(M, 0, 1);
++                b.token[0] = t_cur; b.pos[0] = cur_pos;
++                b.n_seq_id[0] = 1; b.seq_id[0][0] = 0; b.logits[0] = true;
++                for (int j = 0; j < D; ++j) {
++                    b.token[j + 1] = draft_toks[j]; b.pos[j + 1] = cur_pos + 1 + j;
++                    b.n_seq_id[j + 1] = 1; b.seq_id[j + 1][0] = 0; b.logits[j + 1] = true;
++                }
++                b.n_tokens = M;
++                const int rc = llama_decode(ctx.get(), b);
++                llama_batch_free(b);
++                if (rc) throw std::runtime_error("SWAT speculative verify decode failed");
++                ++n_verify_steps;
++
++                // 3. Exact target verification & emission
++                accepted.clear();
++                bool hit_eog = false;
++                for (int j = 0; j <= D; ++j) {
++                    const llama_token tok_j = sample_tgt(j);
++                    if (llama_vocab_is_eog(vocab, tok_j)) {
++                        hit_eog = true;
++                        result["finish_reason"] = "stop";
++                        break;
++                    }
++                    if (sampler) common_sampler_accept(sampler.get(), tok_j, true);
++                    accepted.push_back(tok_j);
++                    generated.push_back(tok_j);
++                    output += common_token_to_piece(vocab, tok_j, true);
++                    tokens.push_back(tok_j);
++                    if (int(generated.size()) >= ngen) break;
++                    if (j < D && tok_j == draft_toks[j]) continue;
++                    break;
++                }
++                const int n_valid_rows = std::max(1, int(accepted.size()));
++                const int n_acc = std::max(0, int(accepted.size()) - (hit_eog ? 0 : 1));
++                n_accepted_total += std::min(D, n_acc);
++                if (hit_eog || int(generated.size()) >= ngen) break;
++
++                // 4. Snapshot accepted target h_nextn BEFORE rollback, then roll back rejected rows
++                h_verify.resize(size_t(n_valid_rows) * size_t(dft_n_embd));
++                for (int r = 0; r < n_valid_rows; ++r) {
++                    const float * hr = llama_get_embeddings_nextn_ith(ctx.get(), r);
++                    if (!hr) throw std::runtime_error("SWAT speculative h_nextn missing");
++                    std::memcpy(h_verify.data() + size_t(r) * size_t(dft_n_embd), hr, size_t(dft_n_embd) * sizeof(float));
++                }
++                if (n_valid_rows < M) {
++                    if (!llama_memory_seq_rm(mem_tgt, 0, cur_pos + n_valid_rows, -1)) {
++                        throw std::runtime_error("SWAT speculative target rollback failed");
++                    }
++                }
++
++                // 5. Catch up ctx.dft KV cache with exact accepted target hidden states
++                llama_memory_seq_rm(mem_dft, 0, cur_pos, -1);
++                b_dft.clear();
++                for (int r = 0; r < n_valid_rows; ++r) {
++                    const llama_token tok_r = (r == 0) ? t_cur : draft_toks[r - 1];
++                    const float * hr = (r == 0) ? pending_h.data() : (h_verify.data() + size_t(r - 1) * size_t(dft_n_embd));
++                    const int32_t idx = b_dft.add(tok_r, cur_pos + r, 0, false);
++                    b_dft.set_embd(idx, { hr, 1, (size_t) dft_n_embd });
++                }
++                if (llama_process(ctx.dft, LLAMA_PROCESS_TYPE_DECODE, b_dft.get()) != 0) {
++                    throw std::runtime_error("SWAT speculative draft catch-up failed");
++                }
++                pending_h.assign(
++                    h_verify.data() + size_t(n_valid_rows - 1) * size_t(dft_n_embd),
++                    h_verify.data() + size_t(n_valid_rows) * size_t(dft_n_embd));
++                t_cur = accepted.back();
++                cur_pos += n_valid_rows;
++            }
++        }
++        const double s_gen = seconds_since(t_gen0);
++        result["gen_seconds"] = s_gen;
++        result["speculative"] = {
++            {"enabled", true},
++            {"n_max", K_max},
++            {"drafted", n_drafted_total},
++            {"accepted", n_accepted_total},
++            {"verify_steps", n_verify_steps},
++            {"accept_rate", n_drafted_total > 0 ? double(n_accepted_total) / double(n_drafted_total) : 0.0},
++            {"tok_per_sec", s_gen > 1e-6 ? double(generated.size()) / s_gen : 0.0},
++        };
++    } else {
++        for (int i = 0; i < ngen; ++i) {
++            const float * logits = llama_get_logits_ith(ctx.get(), -1);
++            llama_token token = sampler ? common_sampler_sample(sampler.get(), ctx.get(), -1)
++                : std::max_element(logits, logits + llama_vocab_n_tokens(vocab)) - logits;
++            if (llama_vocab_is_eog(vocab, token)) { result["finish_reason"] = "stop"; break; }
++            if (sampler) common_sampler_accept(sampler.get(), token, true);
++            generated.push_back(token);
++            output += common_token_to_piece(vocab, token, true);
++            tokens.push_back(token);
++            decode(n + i, 1, true);
++        }
++        const double s_gen = seconds_since(t_gen0);
++        result["gen_seconds"] = s_gen;
++        result["speculative"] = {
++            {"enabled", false},
++            {"tok_per_sec", s_gen > 1e-6 ? double(generated.size()) / s_gen : 0.0},
++        };
 +    }
-+    result["gen_seconds"] = seconds_since(t_gen0);
 +    result["content"] = output;
 +    result["generated_tokens"] = generated;
 +    if (!result.contains("finish_reason")) result["finish_reason"] = "length";
 +    result["kv_injected"] = patch != "none";
 +    return result;
++}
++static json run(llama_model * model, const common_params & params, const json & request) {
++    return run(model, nullptr, params, request);
 +}
 +}

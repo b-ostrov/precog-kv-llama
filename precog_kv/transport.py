@@ -109,10 +109,23 @@ class LlamaEndpoint:
         base = self.main_url if target == "main" else self.decider_url
         return self._post(f"{base}/tokenize", {"content": text, "add_special": False, "parse_special": True})["tokens"]
 
-    def decide(self, context: str, questions: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], float]:
+    def decide(
+        self,
+        context: str,
+        questions: dict[str, dict[str, Any]],
+        return_h31: bool = False,
+        h31_mode: str = "state_end",
+    ) -> tuple[dict[str, Any], float] | tuple[dict[str, Any], float, str | None]:
         t0 = time.monotonic()
-        out = self._post(f"{self.decider_url}/v1/decisions", {"state": context, "questions": questions})
-        return out["answers"], time.monotonic() - t0
+        payload: dict[str, Any] = {"state": context, "questions": questions}
+        if return_h31:
+            payload["return_h31"] = True
+            payload["h31_mode"] = h31_mode
+        out = self._post(f"{self.decider_url}/v1/decisions", payload)
+        dt = time.monotonic() - t0
+        if return_h31:
+            return out["answers"], dt, out.get("h31_b64")
+        return out["answers"], dt
 
     def chat_completions(
         self,

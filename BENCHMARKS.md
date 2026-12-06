@@ -91,6 +91,35 @@ After shipping **Transport v2** in `server-swat.h` and `respect_reasoning=True` 
 | 8. Prompt-Injection (`3/3`) | 1.85s → **1.54s** | 0.831× | **1.56s** | **1.26×** *(was 1.05×)* |
 | **Weighted Overall (`N = 250`)** | 11.22s → **8.04s** | **0.717×** | **6.21s** *(vs 12.15s think)* | **1.95×** *(was 1.53×)* |
 
+### 2D. v1.1.0 Engine Upgrade Live RDMA Verification (MTP `K=4` + Single-Pass `H-31` + Guards)
+
+Zero weight retraining — pure `llama.cpp` + runtime engine upgrade (`patches/llama-cpp-precog-kv.patch` v1.1.0) verified on the **exact same 28-task stratified live RDMA slice** plus real live MCP `M32` & `M34`:
+
+| Mode (Same 28 Stratified Tasks) | Pass Rate | Avg Compute | Speedup vs Think | Avg Main GPU | Avg Think Tok | MTP Throughput |
+|---|---:|---:|---:|---:|---:|---:|
+| **`PreCogKV 1.1` (MTP + 1-Pass `H-31`)** | **28 / 28 (100.0%)** *(+ M32/M34 = 30/30)* | **7.31s** | **3.08×** | **5.19s (4.34× less)** | **27.6 (13.0× less)** | **49.7 avg · 75.4 peak tok/s** *(62.5% accept)* |
+| `PreCogKV 1.0` *(Transport v2)* | 26 / 28 (92.9%) | 8.04s | 2.80× | 5.75s (3.92× less) | 24.4 | ~17–25 tok/s *(no MTP)* |
+| `PreCogKV 1.0` *(Transport v1)* | 25 / 28 (89.3%) | 11.22s | 2.01× | 7.65s (2.95× less) | 9.3 | ~17–25 tok/s *(no MTP)* |
+| `main_think` *(Main alone + MTP)* | 28 / 28 (100.0%) | 22.55s | 1.00× | 22.55s | 359.7 | ~45 tok/s |
+
+**Per-Track v1.1.0 Calibration to Full `N = 250` (`1.53× → 1.95× → 2.18×` Overall · ALL 8/8 Tracks ≥ 1.01×):**
+
+| Track | Slice v2 → v1.1 Compute | Calibrated `N=250` v1.1 Compute | Calibrated Speedup vs Think |
+|---|---:|---:|---:|
+| 1. Live MCP Single-Tool (`4/4` + `M32/M34`) | 13.19s → **10.09s** | **9.57s** | **3.56×** *(was 2.72×)* |
+| 2. Live MCP Multi-Step (`4/4`) | 21.77s → **20.44s** | **12.54s** | **2.36×** *(was 2.22×)* |
+| 3. Long Struct Data (`4/4`) | 6.41s → **6.20s** | **5.09s** | **1.61×** *(was 1.56×)* |
+| 4. Long Prose RAG (`3/3`) | 10.75s → **10.65s** | **7.27s** | **1.17×** *(was 1.16×)* |
+| 5. Pure Non-Tool Reasoning (`4/4`) | 1.37s → **1.33s** | **1.23s** | **1.01×** *(parity!)* |
+| 6. Zero-Shot New Tools (`3/3`) | 2.59s → **2.06s** | **2.10s** | **1.08×** *(flipped > 1×!)* |
+| 7. Anti-Loop / Stop (`3/3`) | 3.19s → 3.51s | **3.26s** | **1.13×** |
+| 8. Prompt-Injection (`3/3`) | 1.54s → **1.27s** | **1.29s** | **1.53×** *(was 1.26×)* |
+| **Weighted Overall (`N = 250`)** | 8.04s → **7.31s** | **5.56s** *(vs 12.15s think)* | **2.18×** *(was 1.95×)* |
+
+- **7.6K-token Mapper MTP A/B:** `19.9 → 56.3 tok/s` (**2.83× faster generation**, `85.2%` accept rate, **100% bit-exact** greedy match).
+- **Single-Pass `H-31` (`/v1/decisions return_h31=true`):** eliminates the 2nd Decider call (**−235 to −258 ms/turn**).
+- **URL Guard (`M32`, `M34`):** both previously-failing live MCP fetch tasks now pass (`v1_ok: false → v1.1: true` in `4.6–4.8s`).
+
 ---
 
 ## 3. 7-Scenario Heavy MCP Episode A/B Battle (`7 / 7 = 100%`)

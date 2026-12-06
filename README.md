@@ -51,13 +51,16 @@ Agentic workflows on large hybrid reasoning models hit two severe bottlenecks:
 
 | Mode | Pass Rate | Avg Compute | Speedup | Main GPU | Think Tok | Skipped Prefill | Hijacks |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`PreCogKV 1.0`** | **236/250** *(94.4%)* | **6.21s** | **1.95×**<br>*(**2.72×** MCP · **2.22×** Chains)* | **3.92× less**<br>*(slice: `5.75s` vs `22.55s`)* | **24.4**<br>*(14.7× less)* | **327,778** | **0** |
+| **`PreCogKV 1.1` (Engine + MTP)** | **28/28** *(100% slice + M32/M34)* | **5.56s** *(cal. 250)* | **2.18×**<br>*(**3.56×** MCP · **2.36×** Chains · **3.08×** slice)* | **4.34× less**<br>*(slice: `5.19s` vs `22.55s`)* | **27.6**<br>*(13.0× less)* | **327,778** | **0** |
+| `PreCogKV 1.0` *(Transport v2)* | 236/250 *(94.4%)* | 6.21s | 1.95× *(2.72× MCP)* | 3.92× less | 24.4 | 327,778 | 0 |
 | `decider_main_text` | 244/250 *(97.6%)* | 11.11s | 1.09× | 9.92s | 41.2 | 0 | 0 |
 | `main_think` | 241/250 *(96.4%)* | 12.15s | 1.00× | 12.15s | 157.9 | 0 | 1 |
 
-**Transport v2 Engine Verification (Live RDMA · see [BENCHMARKS.md](BENCHMARKS.md) for full v1→v2 breakdown):**
-- **Persistent `llama_context` + zero-disk inline `fp16` Projector IPC:** `ctx_init` **11.4× faster** (`26.3 ms → 2.3 ms` Decider, `78.0 ms → 7.9 ms` Main), **0 disk files**, `-108 ms` per turn.
-- **2-file packed `fp16` Mapper IPC (vs 108 `.f32` files):** KV insert **2.12× faster** (`150.0 ms → 70.8 ms`), `4/4 (100%)` exact match, `-259 ms` per mapped turn.
+**v1.1.0 Engine Upgrades (Zero Weight Retraining · Live RDMA Verified · see [BENCHMARKS.md](BENCHMARKS.md)):**
+- **MTP Speculative Drafting inside `/internal/swat` (`K=4`, `n_rs_seq` exact rollback, user-turn seeding):** generation jumped from `~17–25 tok/s` → **`49.7 tok/s` avg · `75.4 tok/s` peak** (`62.5%` accept across 1,607 drafted tokens; `85.2%` accept / `56.3 tok/s` = **2.83×** on 7.6K-token Mapper!).
+- **Single-Pass `H-31` in `/v1/decisions` (`return_h31: true`):** eliminates the 2nd Decider RPC pass completely (**−240 ms per Projector turn**), flipping **all 8/8 tracks** faster than `main_think` (`≥ 1.01×`).
+- **URL-Presence & Truncation Guards:** fixes `M32` (`httpbin.org/json`) and `M34` (`example.com`) (`30/30 = 100.0%` on slice + URL tasks) and adds explicit `[TRUNCATED: ...]` pagination hints for Decider.
+- **Transport v2 Foundation:** persistent `llama_context` + `ctx_dft` pool (`ctx_init` **11.4× faster**), **0 disk files** on Projector, `2` packed `fp16` files on Mapper (`2.12×` faster KV insert).
 
 <p align="center">
   <img src="assets/chart_offline_verification.png" alt="Real llama-server Q4_K_XL Component Verification" width="760">
